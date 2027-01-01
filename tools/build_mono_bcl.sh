@@ -23,8 +23,12 @@ if [ ! -f "$SRC/mcs/build/common/Consts.cs" ]; then
   sed 's/@MONO_VERSION@/4.8.0/g' "$SRC/mcs/build/common/Consts.cs.in" > "$SRC/mcs/build/common/Consts.cs"
 fi
 
-ASSEMBLIES="corlib System System.XML Mono.Security System.Configuration System.Core System.Security System.Transactions Mono.Data.Tds System.EnterpriseServices System.Numerics System.Xml.Linq Mono.Posix"
-DLLS="mscorlib.dll System.dll System.Xml.dll Mono.Security.dll System.Configuration.dll System.Core.dll System.Security.dll System.Transactions.dll Mono.Data.Tds.dll System.EnterpriseServices.dll System.Numerics.dll System.Xml.Linq.dll Mono.Posix.dll"
+# System.Xml.Linq arrastra System.Runtime.Serialization, que a su vez necesita
+# System.ServiceModel.Internals, SMDiagnostics y System.Data. Se agregan todos
+# (su cierre de dependencias ya queda cubierto por la lista). El orden lo
+# resuelve el bucle multi-pasada de abajo.
+ASSEMBLIES="corlib System System.XML Mono.Security System.Configuration System.Core System.Security System.Transactions Mono.Data.Tds System.EnterpriseServices System.Numerics System.ServiceModel.Internals SMDiagnostics System.Data System.Runtime.Serialization System.Xml.Linq Mono.Posix"
+DLLS="mscorlib.dll System.dll System.Xml.dll Mono.Security.dll System.Configuration.dll System.Core.dll System.Security.dll System.Transactions.dll Mono.Data.Tds.dll System.EnterpriseServices.dll System.Numerics.dll System.ServiceModel.Internals.dll SMDiagnostics.dll System.Data.dll System.Runtime.Serialization.dll System.Xml.Linq.dll Mono.Posix.dll"
 
 # Algunos ensamblados se referencian entre si (p.ej. System.Core necesita
 # Mono.Posix). En vez de fijar el orden exacto, compilamos en varias pasadas:
