@@ -408,6 +408,7 @@ int compat_strerror_r(int e, char *buf, size_t n) { if (n) { strncpy(buf, strerr
 static uint64_t g_main_tls[16];
 void compat_tls_setup(void) {
     extern uint64_t g_tls_vaddr; extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
+    extern uint64_t g_game_base;
     /* Si el .so ya cargo y trae TLS propio (.tdata/.tbss), el bloque va en TPIDR_EL0 + tls_boff,
        despues de las ranuras bionic. Cada hilo del juego recibe su propia copia. */
     if (g_tls_memsz && g_game_base) {
