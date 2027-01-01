@@ -41,7 +41,7 @@ LDFLAGS  = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) \
            -Wl,--allow-multiple-definition -Wl,--no-relax
 
 # libvulkan.a (NVK loaderless): whole-archive para no descartar la dispatch del ICD.
-LIBS    := -Wl,--whole-archive -lvulkan -Wl,--no-whole-archive -lzstd -lz -lexpat -lnx
+LIBS    := -Wl,--whole-archive -lvulkan -Wl,--no-whole-archive -lzstd -lz -lexpat -lnx -lm
 
 LIBDIRS := $(PORTLIBS) $(LIBNX) $(NVK_SDK)
 
