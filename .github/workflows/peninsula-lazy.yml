@@ -1,0 +1,58 @@
+name: The Forest Peninsula (Lazy, ARMv8.0)
+
+# Compila la APK Lazy JIT de Project Peninsula (The Forest para Android)
+# recompilada para ARMv8.0 (Cortex-A57 de la Switch). NO lleva archivos del juego.
+# Repo publico -> minutos de Actions gratis.
+on:
+  push:
+    branches: [peninsula]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Liberar espacio en disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk \
+                      /usr/local/share/boost "/usr/local/lib/android" || true
+          df -h /
+
+      - name: Compilar APK Lazy (armv8.0)
+        run: |
+          chmod +x build.sh tools/*.sh jit/*.sh 2>/dev/null || true
+          ./build.sh --lazy
+
+      - name: Renombrar APK
+        id: apk
+        run: |
+          set -e
+          mkdir -p dist
+          f=$(ls out/*.apk | head -1)
+          out="dist/TheForest-Peninsula-ARMv8.0-Lazy.apk"
+          cp "$f" "$out"
+          ls -la dist
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Subir APK como artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheForest-Peninsula-ARMv8.0-Lazy
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publicar release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: peninsula-armv8-${{ github.run_number }}
+          name: The Forest Peninsula ARMv8.0 (Lazy) build ${{ github.run_number }}
+          body: |
+            APK Lazy JIT de Project Peninsula recompilada para ARMv8.0 (Cortex-A57 / Switch).
+            No incluye archivos del juego: hay que importar tu copia de PC de The Forest.
+            Hecho por Ascencion H.O y su equipo (NxMastersTeam).
+          files: dist/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

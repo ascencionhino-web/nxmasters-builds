@@ -1,0 +1,20 @@
+The Forest para Nintendo Switch (Android/Switchroot) - build ARMv8.0
+====================================================================
+
+Hecho por Ascencion H.O y su equipo (NxMastersTeam)
+
+Adaptacion a la Switch:
+- Recompilacion de la APK Lazy JIT de Project Peninsula para ARMv8.0
+  (Cortex-A57 de la Switch), bajando -march de armv8.2-a a armv8-a+crc
+  en libmain.so (runtime), DXVK, Mono y GUEST_OPT.
+
+Base upstream (con agradecimiento):
+- Project Peninsula (The Forest para Android) - XHYN-PH
+- Runtime original - zwaetschge
+- pcrecomp (lifter x86-64 -> C) - MIT
+- DXVK Native (D3D11 -> Vulkan) - zlib
+- Unity-Technologies/mono - MIT/LGPL
+- SDL3 - zlib
+
+Licencia: ver LICENSE y THIRD_PARTY_NOTICES.md del proyecto.
+Esta APK NO contiene archivos del juego. Requiere tu copia de PC de The Forest.
