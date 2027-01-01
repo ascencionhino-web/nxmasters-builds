@@ -1,0 +1,58 @@
+/* Imports extra de The Forest (libmain.so) que no estan en newlib ni en compat.c. */
+#include <switch.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+void plog(const char *fmt, ...);
+
+int  compat_android_get_device_api_level(void) { return 33; }           /* Android 13 */
+int  compat___android_log_write(int prio, const char *tag, const char *msg) {
+    (void)prio; plog("[android] %s: %s", tag ? tag : "?", msg ? msg : "");
+    return 0;
+}
+int  compat___libc_current_sigrtmin(void) { return 34; }
+int  compat___libc_current_sigrtmax(void) { return 64; }
+int  compat_getpagesize(void) { return 0x1000; }
+
+size_t compat_strlcpy(char *d, const char *s, size_t n) {
+    size_t l = strlen(s);
+    if (n) { size_t c = l < n - 1 ? l : n - 1; memcpy(d, s, c); d[c] = 0; }
+    return l;
+}
+
+/* bionic: __vsnprintf_chk(str, size, flags, slen, fmt, ap) */
+int compat___vsnprintf_chk(char *s, size_t n, int flag, size_t slen, const char *fmt, va_list ap) {
+    (void)flag; (void)slen; return vsnprintf(s, n, fmt, ap);
+}
+
+int compat_sched_get_priority_max(int policy) { (void)policy; return 0x3f; }
+int compat_sched_get_priority_min(int policy) { (void)policy; return 0; }
+
+void compat_pthread_exit(void *ret) { (void)ret; svcExitThread(); }
+
+int compat_getrandom(void *buf, size_t n, unsigned flags) { (void)flags; randomGet(buf, n); return (int)n; }
+
+struct tfx_iovec { void *base; size_t len; };
+long compat_writev(int fd, const struct tfx_iovec *iov, int cnt) {
+    long tot = 0;
+    for (int i = 0; i < cnt; i++) {
+        ssize_t w = write(fd, iov[i].base, iov[i].len);
+        if (w < 0) return tot ? tot : -1;
+        tot += w;
+        if ((size_t)w < iov[i].len) break;
+    }
+    return tot;
+}
+
+struct tfx_ts { long sec; long nsec; };
+int compat_clock_nanosleep(int clk, int flags, const struct tfx_ts *req, struct tfx_ts *rem) {
+    (void)clk; (void)flags; (void)rem;
+    if (req) svcSleepThread((u64)req->sec * 1000000000ULL + (u64)req->nsec);
+    return 0;
+}
+
+time_t compat_timegm(struct tm *tm) { return mktime(tm); }   /* en la Switch newlib no hay zona horaria: mktime = UTC */
