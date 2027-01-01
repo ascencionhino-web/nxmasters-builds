@@ -12,6 +12,10 @@ if [ ! -f "$SRC/configure" ]; then
 fi
 
 mkdir -p "$DST" "$ASSETS"
+# El build de la BCL escribe archivos de respuesta en mcs/build/deps; si ese
+# directorio no existe, gensources.sh falla y make entra en bucle infinito
+# (regenerando el .inc que nunca puede crear). Crearlo de antemano lo evita.
+mkdir -p "$SRC/mcs/build/deps"
 
 ASSEMBLIES="corlib System System.XML Mono.Security System.Configuration System.Core System.Security System.Transactions Mono.Data.Tds System.EnterpriseServices System.Numerics System.Xml.Linq Mono.Posix"
 DLLS="mscorlib.dll System.dll System.Xml.dll Mono.Security.dll System.Configuration.dll System.Core.dll System.Security.dll System.Transactions.dll Mono.Data.Tds.dll System.EnterpriseServices.dll System.Numerics.dll System.Xml.Linq.dll Mono.Posix.dll"
