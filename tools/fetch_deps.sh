@@ -35,8 +35,12 @@ if [ ! -d dxvk-native/.git ]; then
 fi
 
 if [ ! -e dxvk-gplall/src/d3d11/d3d11_device.cpp ]; then
-  git clone -q --depth 1 --branch "$DXVK269_TAG" --recurse-submodules "$DXVK269_REPO" dxvk-gplall
-  echo "dxvk-gplall $DXVK269_TAG"
+  if git clone -q --depth 1 --branch "$DXVK269_TAG" --recurse-submodules "$DXVK269_REPO" dxvk-gplall 2>/dev/null; then
+    echo "dxvk-gplall $DXVK269_TAG"
+  else
+    echo "WARN: dxvk-gplall ($DXVK269_TAG) no disponible; se omite el backend DXVK 2.6.9 (se usa 1.9.2)"
+    rm -rf dxvk-gplall
+  fi
 fi
 
 if [ ! -d mono/.git ]; then

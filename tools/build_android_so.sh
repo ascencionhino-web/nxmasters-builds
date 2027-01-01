@@ -26,7 +26,9 @@ $CMAKE -S $ROOT/android/native -B $BD -G Ninja -DCMAKE_MAKE_PROGRAM=$NINJA \
   -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
   -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release $EXTRA_CMAKE "-DGUEST_OPT=${GUEST_OPT:--O2;-march=armv8-a+crc}" > $BD.cmake.log 2>&1 || { tail -30 $BD.cmake.log; exit 1; }
 if [ $# -gt 0 ]; then $NINJA -C $BD -j${JOBS:-14} "$@"; exit $?; fi
-$NINJA -C $BD -j${JOBS:-14} main hp_dxvk_192 hp_dxvk_269
+DXVK269_TGT=""
+[ -f "$ROOT/build/dxvk-269/PREPARE_269_SHA256" ] && DXVK269_TGT="hp_dxvk_269"
+$NINJA -C $BD -j${JOBS:-14} main hp_dxvk_192 $DXVK269_TGT
 J=$ROOT/android/app/src/main/jniLibs/arm64-v8a
 mkdir -p $J
 S=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip
