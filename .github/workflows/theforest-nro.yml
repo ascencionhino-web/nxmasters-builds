@@ -1,0 +1,75 @@
+name: The Forest NX (NRO nativo, nube)
+
+# Compila el NRO en GitHub (nube), SIN el runner self-hosted, con la imagen
+# devkitpro/devkita64. Repo publico -> minutos gratis. Sin archivos del juego.
+# Baja el driver Vulkan (mesa-sdk) del release de fh2-nvk (publico).
+on:
+  push:
+    branches: [theforest-nro]
+    paths: ['switch/**', '.github/workflows/theforest-nro.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  nro:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Herramientas + portlibs (zlib/zstd/expat)
+        run: |
+          (command -v zstd && command -v curl) || (apt-get update && apt-get install -y --no-install-recommends zstd curl ca-certificates)
+          dkp-pacman -Sy --noconfirm || true
+          dkp-pacman -S --needed --noconfirm switch-zlib switch-zstd switch-libexpat || \
+            pacman -S --needed --noconfirm switch-zlib switch-zstd switch-libexpat || true
+          ls /opt/devkitpro/portlibs/switch/lib/libz.a
+
+      - name: Driver Vulkan (mesa-sdk de fh2-nvk)
+        run: |
+          set -e
+          T=$(curl -fsSL https://api.github.com/repos/ascencionhino-web/fh2-nvk/releases/latest | grep -o '"tag_name"[^,]*' | head -1 | sed 's/.*: *"//;s/"//')
+          echo "NVK tag: $T"
+          U=https://github.com/ascencionhino-web/fh2-nvk/releases/download/$T
+          curl -fsSL -o mesa-sdk.tar.zst "$U/mesa-sdk.tar.zst"
+          mkdir -p out && zstd -dc mesa-sdk.tar.zst | tar -x -C out
+          ls -la out/mesa-sdk/opt/devkitpro/portlibs/switch/lib/libvulkan.a
+
+      - name: Compilar NRO
+        run: |
+          set -e
+          export DEVKITPRO=/opt/devkitpro
+          cd switch && make -j2 NVK_SDK="$GITHUB_WORKSPACE/out/mesa-sdk/opt/devkitpro/portlibs/switch"
+          ls -la theforest-nx.nro
+
+      - name: Subir NRO como artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheForest-NX-nro
+          path: switch/theforest-nx.nro
+          if-no-files-found: error
+
+      - name: Publicar NRO en la rama 'nro' (descarga por git)
+        run: |
+          set -e
+          cp switch/theforest-nx.nro /tmp/theforest-nx.nro
+          cd /tmp && rm -rf r && mkdir r && cd r && git init -q
+          git config user.name "ci"; git config user.email "ci@local"
+          cp /tmp/theforest-nx.nro TheForest-NX.nro
+          printf 'NRO nativo de The Forest (Hito 1). Build %s.\n' "${{ github.run_number }}" > README.txt
+          git add -f TheForest-NX.nro README.txt
+          git commit -q -m "NRO build ${{ github.run_number }} [skip ci]"
+          git branch -M nro
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" nro
+
+      - name: Publicar release
+        if: always()
+        continue-on-error: true
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          gh release create "nro-${{ github.run_number }}" switch/theforest-nx.nro -R "${{ github.repository }}" -t "The Forest NX (Hito 1) build ${{ github.run_number }}" -n "NRO nativo. Ponlo en sdmc:/switch/ y abrelo desde el hbmenu." || echo "release opcional fallo"
+        env:
+          GH_TOKEN: ${{ github.token }}
