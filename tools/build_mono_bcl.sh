@@ -21,7 +21,7 @@ ASSEMBLIES="corlib System System.XML Mono.Security System.Configuration System.C
 DLLS="mscorlib.dll System.dll System.Xml.dll Mono.Security.dll System.Configuration.dll System.Core.dll System.Security.dll System.Transactions.dll Mono.Data.Tds.dll System.EnterpriseServices.dll System.Numerics.dll System.Xml.Linq.dll Mono.Posix.dll"
 
 for dir in $ASSEMBLIES; do
-  make -C "$SRC/mcs/class/$dir" PROFILE=net_4_x RUNTIME=mono MCS=mcs RESGEN=true CIL_STRINGREPLACER=true
+  make -C "$SRC/mcs/class/$dir" PROFILE=net_4_x RUNTIME=mono MCS=mcs RESGEN=true CIL_STRINGREPLACER=true NO_SIGN_ASSEMBLY=yes
 done
 
 for dll in $DLLS; do
