@@ -8,6 +8,9 @@ on:
     branches: [peninsula]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -43,6 +46,24 @@ jobs:
           name: TheForest-Peninsula-ARMv8.0-Lazy
           path: dist/*.apk
           if-no-files-found: error
+
+      - name: Publicar APK en la rama 'apk' (descarga por git)
+        run: |
+          set -e
+          cp dist/TheForest-Peninsula-ARMv8.0-Lazy.apk /tmp/peninsula.apk
+          cd /tmp
+          rm -rf apkrepo && mkdir apkrepo && cd apkrepo
+          git init -q
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          cp /tmp/peninsula.apk TheForest-Peninsula-ARMv8.0-Lazy.apk
+          printf 'APK Lazy ARMv8.0 de The Forest (Project Peninsula) para Switch.\nBuild %s. Hecho por Ascencion H.O y su equipo.\n' "${{ github.run_number }}" > README.txt
+          git add -f TheForest-Peninsula-ARMv8.0-Lazy.apk README.txt
+          git commit -q -m "APK build ${{ github.run_number }} [skip ci]"
+          git branch -M apk
+          git push -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publicar release
         uses: softprops/action-gh-release@v2
