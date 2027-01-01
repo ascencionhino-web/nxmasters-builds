@@ -273,6 +273,7 @@ int main(void) {
     /* 0.26: otra vez encendido. La 0.25 volvio a perder la GPU (mmu fault en ..c7a78000) con la liberacion aplazada
        puesta; si pasa de nuevo, esta lista dice si esa direccion era memoria ya liberada o es otra cosa. */
     setenv("NVK_DEBUG", "vm", 1);
+    setenv("DXVK_HUD", "fps", 1);   /* contador de FPS de DXVK en pantalla (como en Android) */
     /* (sin MESA_LOG_FILE: Mesa abria el mismo archivo otra vez y se pisaban; sus errores van a stderr = este archivo)
        Las mejoras experimentales de NVK hechas para FH2/prototype2 (dibujo por partes, set 4 por diferencias) se
        apagan: Payback 3 no las pide y son sospechosas de la GPU perdida. */
