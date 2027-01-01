@@ -393,10 +393,31 @@ long compat_sysconf(int n) {
         default: return -1;
     }
 }
-/* syscall: el juego solo usa gettid (178, para __cxa_guard) y rt_sigprocmask (135). */
+/* syscall: gettid (178), rt_sigprocmask (135) y process_vm_readv (270, DXVK lee su propia memoria). */
+struct tfx_iov { void *base; size_t len; };
 long compat_syscall(long n, ...) {
     if (n == 178) return compat_gettid();
     if (n == 135) return 0;
+    if (n == 270) {   /* process_vm_readv: mismo proceso -> copiar remote_iov a local_iov */
+        va_list ap; va_start(ap, n);
+        (void)va_arg(ap, long);                                  /* pid (nosotros mismos) */
+        const struct tfx_iov *liov = va_arg(ap, const struct tfx_iov *);
+        unsigned long lcnt = va_arg(ap, unsigned long);
+        const struct tfx_iov *riov = va_arg(ap, const struct tfx_iov *);
+        unsigned long rcnt = va_arg(ap, unsigned long);
+        va_end(ap);
+        if (!liov || !riov) return -1;
+        unsigned long li = 0, ri = 0; size_t lo = 0, ro = 0, total = 0;
+        while (li < lcnt && ri < rcnt) {
+            size_t lrem = liov[li].len - lo, rrem = riov[ri].len - ro;
+            size_t c = lrem < rrem ? lrem : rrem;
+            if (c) memcpy((char *)liov[li].base + lo, (char *)riov[ri].base + ro, c);
+            total += c; lo += c; ro += c;
+            if (lo >= liov[li].len) { li++; lo = 0; }
+            if (ro >= riov[ri].len) { ri++; ro = 0; }
+        }
+        return (long)total;
+    }
     plog("syscall(%ld) no soportado", n);
     return -1;
 }
