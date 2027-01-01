@@ -238,6 +238,28 @@ static int load_so(void) {
     return 0;
 }
 
+/* Arranca el juego por su entrada de SDL (SDL_main), en un hilo propio con pila grande y los 4 nucleos.
+   Antes espera a que se cierre la consola de texto, para que la pantalla sea del juego (Vulkan). */
+static Thread g_sdl_thr;
+static void sdl_thread(void *a) {
+    (void)a;
+    while (!g_console_off_done) svcSleepThread(10000000);   /* esperar a que la pantalla quede libre */
+    compat_tls_setup();                                     /* TLS del modulo para este hilo */
+    int (*sdl_main)(int, char **) = so_find(&g_so, "SDL_main");
+    if (!sdl_main) { plog("no encuentro SDL_main"); g_game_thread_dead = 1; return; }
+    plog("-- SDL_main en +0x%llx (arranca el juego)", (unsigned long long)((uint64_t)(uintptr_t)sdl_main - g_so.base));
+    char arg0[] = "TheForest"; char *argv[] = { arg0, NULL };
+    int r = sdl_main(1, argv);
+    plog("-- SDL_main devolvio %d", r);
+    g_game_thread_dead = 1;
+}
+static void run_sdl(void) {
+    g_console_off_req = 1;   /* el bucle principal cerrara la consola */
+    if (R_FAILED(threadCreate(&g_sdl_thr, sdl_thread, NULL, NULL, 0x400000, 0x2B, -2))) { plog("no pude crear el hilo de SDL"); return; }
+    threadStart(&g_sdl_thr);
+    plog("-- hilo de SDL_main arrancado (pila 4 MB)");
+}
+
 int main(void) {
     mkdir(DIR_, 0777);
     plog_open(DIR_ "/log.txt");
@@ -270,59 +292,12 @@ int main(void) {
         padUpdate(&pad);
         u64 d = padGetButtonsDown(&pad);
         if ((d & HidNpadButton_Plus) && !g_game_started) break;   /* ya en el juego, (+) = pausa y mapa; salir con HOME */
-        if (ok && !g_game_started && (d & HidNpadButton_A)) { run_init(); run_onload(); run_game(); g_game_started = 1; }
+        if (ok && !g_game_started && (d & HidNpadButton_A)) { run_init(); run_sdl(); g_game_started = 1; }
         if (g_console_off_req && !g_console_off_done) { plog("consola de texto cerrada: la pantalla es del juego"); consoleExit(NULL); g_console_off_done = 1; }
         if (!g_console_off_done) { plog_pump(); consoleUpdate(NULL); }
         else {
-            { extern void input_poll(void *, void **, PadState *); input_poll(&g_act, g_cbs, &pad); }
-            /* En Android, Java llama GAME_Vsync(tiempo en ns) en cada vsync (Choreographer): el juego guarda la hora del
-               vsync y la cuenta (+0x5f0710 / +0x5f0718) y su marcapasos de cuadros (+0x10e40c) se guia por ella. */
-            if (g_game_started) {
-                static void (*vs)(void *, void *, int64_t); static int looked;
-                if (!looked) {
-                    looked = 1; vs = jni_native("GAME_Vsync");
-                    /* no va por RegisterNatives: es una funcion exportada Java_..._GAME_1Vsync (0.21: "GAME_Vsync NO") */
-                    if (!vs) vs = so_find(&g_so, "Java_net_apex_1designs_pb3_PaybackActivity_GAME_1Vsync");
-                    void (*rr)(void *, void *, float) = jni_native("GAME_SetRefreshRate");
-                    if (rr) rr(jni_env(), (void *)0x7000, 60.0f);
-                    plog("-- GAME_Vsync %s, GAME_SetRefreshRate(60) %s", vs ? "si" : "NO", rr ? "si" : "NO");
-                }
-                if (vs) vs(jni_env(), (void *)0x7000, (int64_t)armTicksToNs(armGetSystemTick()));
-                /* Monedas ilimitadas y sin anuncios: el juego las guarda como banderas del perfil (+0x4271f00):
-                   +0x79d3 = "coin_unlimited" y +0x79d4 = "noads" (las revisa la rutina de compras +0x1183a4, casos
-                   16 y 17). El mod le quito al juego la revision de compras (+0x117ec8 devuelve 0), asi que se ponen
-                   directo, cada cuadro, por si el juego recarga el perfil. */
-                { volatile uint8_t *pf = (volatile uint8_t *)(g_so.base + 0x4271f00);
-                  static int said;
-                  if (!pf[0x79d3] || !pf[0x79d4]) { pf[0x79d3] = 1; pf[0x79d4] = 1; if (said++ < 3) plog("monedas: ilimitadas y sin anuncios puestas en el perfil"); } }
-            }
+            /* el juego corre en su propio hilo (SDL_main); aqui solo mantenemos vivo el applet */
             svcSleepThread(16000000);
-            static u64 last; u64 now = armTicksToNs(armGetSystemTick());
-            if (now - last > 10000000000ull) {   /* cada 10 s */
-                last = now;
-                { extern void vk_cache_tick(void); vk_cache_tick(); }
-                { extern void pb_sprite_report(void); if (g_game_started) pb_sprite_report(); }
-                if (g_game_started) {   /* dinero: perfil (+0x4271f00, campo +0x7ef8) y el numero que dibuja el HUD (+0x5dbf78) */
-                    int64_t din = *(volatile int64_t *)(g_so.base + 0x4271f00 + 0x7ef8);
-                    int64_t hud = *(volatile int64_t *)(g_so.base + 0x5dbf78);
-                    plog("dinero: perfil %lld, en pantalla %lld (el mod pone 99999999)", (long long)din, (long long)hud);
-                }
-                if (stderr) fflush(stderr);
-                plog("avance: %u assets (%llu MB), %u cuadros, ultimo: %s", g_stat_assets, g_stat_bytes >> 20, g_stat_frames, g_stat_last);
-                { extern void compat_wcache_report(void); compat_wcache_report(); extern void vk_frame_report(void); if (g_stat_frames > 50) vk_frame_report(); }
-                /* si la carga se queda quieta (mas de 2000 cuadros), ver donde espera cada hilo: 3 veces */
-                /* 0.24 tomo las muestras a los 2000 cuadros, cuando todavia cargaba (270 de 364 assets): llegaron
-                   tarde para nada. Ahora se miden cuando la carga YA se quedo quieta: 30 s sin abrir assets nuevos.
-                   Se mira el bucle de la pantalla de carga del juego (+0x39f41c) y donde esta cada hilo. 3 veces. */
-                static unsigned last_assets; static u64 still_since; static int nsamp; static u64 last_samp;
-                if (g_stat_assets != last_assets) { last_assets = g_stat_assets; still_since = now; }
-                if (g_stat_frames > 3000 && now - still_since > 30000000000ull && nsamp < 3 && now - last_samp > 50000000000ull) {
-                    nsamp++; last_samp = now;
-                    extern void compat_dump_loadloop(uint64_t, uint64_t); compat_dump_loadloop(g_so.base, g_so.span);
-                    if (nsamp == 1) { extern void compat_sample_threads(uint64_t, uint64_t, int); compat_sample_threads(g_so.base, g_so.span, 12); }
-                    if (stderr) fflush(stderr);
-                }
-            }
         }
     }
     { extern void compat_wcache_flush_all(void); compat_wcache_flush_all(); }   /* guardados pendientes a la SD */
