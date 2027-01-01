@@ -7,6 +7,7 @@
 
 #define UP(x, a) (((x) + (a) - 1) & ~((uint64_t)(a) - 1))
 
+static int fail(char *err, size_t n, const char *fmt, ...);
 /* TLS del .so (lo llena so_begin; lo lee compat_tls_setup al armar cada hilo). */
 uint64_t g_tls_vaddr = 0;
 size_t g_tls_filesz = 0, g_tls_memsz = 0, g_tls_boff = 0;
