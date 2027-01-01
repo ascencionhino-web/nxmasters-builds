@@ -9,7 +9,7 @@
 
 void plog(const char *fmt, ...);
 
-int  compat_android_get_device_api_level(void) { return 33; }           /* Android 13 */
+int  compat_android_get_device_api_level(void) { return 27; }           /* Android 8.1: evita el setup de namespaces del linker (API>=28, ld-android.so) que no soportamos */
 int  compat___android_log_write(int prio, const char *tag, const char *msg) {
     (void)prio; plog("[android] %s: %s", tag ? tag : "?", msg ? msg : "");
     return 0;
