@@ -1,0 +1,745 @@
+/* Adaptadores entre la libc de Android (bionic) y la de la Switch (newlib). Solo lo que el juego importa de verdad
+   (ver import_list.inc). Los tamanos/disposiciones de bionic arm64 estan copiados a mano; si algo falla, el log lo dira. */
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <malloc.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include <switch.h>
+#include "log.h"
+#include "guard.h"
+
+#define ROOT "sdmc:/switch/payback3/fs"
+
+/* ---------- rutas: el juego pide /data/..., /sdcard/... -> carpeta propia en la SD ---------- */
+static const char *fixpath(const char *p, char *out, size_t n) {
+    if (!p) return p;
+    if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); return out; }
+    if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
+    snprintf(out, n, ROOT "/%s", p);
+    return out;
+}
+#define FIX(p) char _fp[512]; p = fixpath(p, _fp, sizeof _fp)
+
+/* ---------- stdout / stderr / __sF: todo va al log ---------- */
+char compat_sf_buf[4096];
+void *compat_stdout_var = compat_sf_buf + 1024;
+void *compat_stderr_var = compat_sf_buf + 2048;
+unsigned long compat_stack_guard = 0x2b992ddfa2326947ul;
+static FILE *mapf(void *f) {
+    if ((char *)f >= compat_sf_buf && (char *)f < compat_sf_buf + sizeof compat_sf_buf) return g_log ? g_log : stdout;
+    return (FILE *)f;
+}
+/* archivos que el juego intenta abrir y no existen: cada nombre distinto una vez (hasta 64). Antes solo se veian los
+   primeros 8 assets, y eran todos el mismo .spv opcional: si el juego espera un archivo que falta, no se veia. */
+void compat_note_missing(const char *what, const char *name, const char *mode) {
+    static char seen[64][96]; static int n; static Mutex mtx;
+    mutexLock(&mtx);
+    for (int i = 0; i < n; i++) if (!strncmp(seen[i], name, 95)) { mutexUnlock(&mtx); return; }
+    int full = n >= 64;
+    if (!full) snprintf(seen[n++], 96, "%s", name);
+    mutexUnlock(&mtx);
+    if (!full) plog("%s NO existe: %s%s%s", what, name, mode ? " modo " : "", mode ? mode : "");
+}
+/* ---------- cache de escritura de los guardados (0.30) ----------
+   El log de 0.29 mostro que, ya en el menu, el hilo principal del juego estaba 8 de 8 veces dentro de fwrite/fclose
+   (funcion +0x37d8e0, guarda "Payback.ini" de ~41 KB) o de remove (+0x11543c). En Android eso cae en la memoria del
+   sistema y no cuesta nada; en la Switch cada vez son ~40 escrituras a la SD + cerrar + borrar: el juego iba a 3 cuadros
+   por segundo. Ahora los archivos que el juego abre para escribir ("w") se guardan en la memoria; si el contenido es
+   igual al anterior no se hace nada, y si cambio, un hilo aparte lo escribe a la SD como mucho cada 2 s (de una vez).
+   Leer, stat, open, remove, unlink y rename ven siempre la ultima version (la de la memoria). */
+typedef struct { char path[256]; uint8_t *data; size_t size; int exists, dirty; u64 gen, wrote_gen, last_ns; } WEnt;
+#define WMAX 48
+static WEnt g_w[WMAX]; static int g_wn; static Mutex g_wmtx; static Thread g_wthr; static int g_wthr_on;
+static volatile unsigned g_w_opens, g_w_same, g_w_sd, g_w_rm;
+/* las entradas nunca se mueven (otro hilo puede tener un puntero mientras escribe a la SD): una entrada olvidada
+   queda con la ruta vacia y se reusa */
+static WEnt *w_find(const char *p) { if (!p[0]) return NULL; for (int i = 0; i < g_wn; i++) if (!strcmp(g_w[i].path, p)) return &g_w[i]; return NULL; }
+static WEnt *w_add(const char *p) {
+    WEnt *e = w_find(p); if (e) return e;
+    if (strlen(p) >= sizeof g_w[0].path) return NULL;
+    for (int i = 0; i < g_wn; i++) if (!g_w[i].path[0]) { e = &g_w[i]; break; }
+    if (!e) { if (g_wn >= WMAX) return NULL; e = &g_w[g_wn++]; }
+    memset(e, 0, sizeof *e); strcpy(e->path, p); return e;
+}
+/* crear las carpetas que faltan antes de un archivo (0.31: el juego guarda en fs/data/ y esa carpeta no existia:
+   "no se pudo escribir .../fs/data/Backup.sav" cada vez; en Android la carpeta de datos ya existe) */
+static void mkdir_parents(const char *path) {
+    char b[512]; size_t n = strlen(path); if (n >= sizeof b) return;
+    memcpy(b, path, n + 1);
+    char *start = strstr(b, ":/"); start = start ? start + 2 : b;
+    for (char *p = start; *p; p++) if (*p == '/') { *p = 0;
+        if (mkdir(b, 0777) != 0 && errno != EEXIST) { static int n; if (n++ < 5) plog("guardado: no se pudo crear la carpeta %s (errno %d: %s)", b, errno, strerror(errno)); }
+        *p = '/'; }
+}
+static void w_write_sd(const char *path, const uint8_t *d, size_t n, int exists) {
+    if (!exists) { remove(path); return; }
+    FILE *f = fopen(path, "wb");
+    if (!f) { mkdir_parents(path); f = fopen(path, "wb"); }
+    if (!f) { static int n; if (n++ < 5) plog("guardado: no se pudo escribir %s (errno %d: %s)", path, errno, strerror(errno)); return; }
+    setvbuf(f, NULL, _IOFBF, 256 * 1024);
+    if (n) fwrite(d, 1, n, f);
+    fclose(f);
+}
+/* escribir una entrada ya (con g_wmtx tomado; lo suelta mientras escribe) */
+static void w_flush_locked(WEnt *e) {
+    if (!e->dirty) return;
+    u64 g = e->gen; int ex = e->exists; size_t n = e->size;
+    uint8_t *c = n ? malloc(n) : NULL; if (n && !c) return;
+    if (n) memcpy(c, e->data, n);
+    char path[256]; strcpy(path, e->path);
+    mutexUnlock(&g_wmtx);
+    w_write_sd(path, c, n, ex);
+    free(c);
+    mutexLock(&g_wmtx);
+    g_w_sd++;
+    e->wrote_gen = g; e->last_ns = armTicksToNs(armGetSystemTick());
+    if (e->gen == g && !strcmp(e->path, path)) e->dirty = 0;
+}
+static void w_flush_path(const char *p) { mutexLock(&g_wmtx); WEnt *e = w_find(p); if (e) w_flush_locked(e); mutexUnlock(&g_wmtx); }
+/* el archivo se va a cambiar por fuera de la cache: escribir lo pendiente y olvidarlo */
+static void w_forget(const char *p) {
+    mutexLock(&g_wmtx);
+    WEnt *e = w_find(p);
+    if (e) { w_flush_locked(e); if (!strcmp(e->path, p) && !e->dirty) { free(e->data); memset(e, 0, sizeof *e); } }
+    mutexUnlock(&g_wmtx);
+}
+void compat_wcache_flush_all(void) {
+    mutexLock(&g_wmtx);
+    for (int i = 0; i < g_wn; i++) w_flush_locked(&g_w[i]);
+    mutexUnlock(&g_wmtx);
+}
+static void w_thread(void *a) {
+    (void)a;
+    for (;;) {
+        svcSleepThread(250000000ll);
+        u64 now = armTicksToNs(armGetSystemTick());
+        mutexLock(&g_wmtx);
+        for (int i = 0; i < g_wn; i++) if (g_w[i].dirty && now - g_w[i].last_ns >= 2000000000ull) w_flush_locked(&g_w[i]);
+        mutexUnlock(&g_wmtx);
+    }
+}
+static void w_start(void) {
+    if (g_wthr_on) return;
+    g_wthr_on = 1;
+    if (R_SUCCEEDED(threadCreate(&g_wthr, w_thread, NULL, NULL, 0x10000, 0x2c, -2))) threadStart(&g_wthr);
+    else g_wthr_on = 0;
+}
+void compat_wcache_report(void) {
+    static unsigned lo, ls, ld, lr;
+    unsigned o = g_w_opens, s = g_w_same, d = g_w_sd, r = g_w_rm;
+    if (o != lo || d != ld || r != lr)
+        plog("guardado: el juego escribio %u veces (%u iguales, no tocan la SD), %u borrados; a la SD: %u", o - lo, s - ls, r - lr, d - ld);
+    lo = o; ls = s; ld = d; lr = r;
+}
+/* FILE de escritura en memoria (funopen) */
+typedef struct { char path[256]; uint8_t *b; size_t n, cap, pos; } WMem;
+static int wm_write(void *c, const char *buf, int len) {
+    WMem *m = c; size_t need = m->pos + (size_t)len;
+    if (need > m->cap) { size_t nc = m->cap ? m->cap : 65536; while (nc < need) nc *= 2;
+        uint8_t *nb = realloc(m->b, nc); if (!nb) return -1; m->b = nb; m->cap = nc; }
+    memcpy(m->b + m->pos, buf, len); m->pos += len; if (m->pos > m->n) m->n = m->pos;
+    return len;
+}
+static long wm_seek(void *c, long off, int wh) {
+    WMem *m = c; long np = wh == SEEK_SET ? off : wh == SEEK_CUR ? (long)m->pos + off : (long)m->n + off;
+    if (np < 0) return -1; m->pos = (size_t)np; return np;
+}
+static int wm_close(void *c) {
+    WMem *m = c;
+    mutexLock(&g_wmtx);
+    g_w_opens++;
+    WEnt *e = w_add(m->path);
+    if (!e) { mutexUnlock(&g_wmtx); w_write_sd(m->path, m->b, m->n, 1); free(m->b); free(m); return 0; }
+    if (e->exists && e->size == m->n && (m->n == 0 || !memcmp(e->data, m->b, m->n))) { g_w_same++; free(m->b); }
+    else { free(e->data); e->data = m->b; e->size = m->n; e->exists = 1; e->dirty = 1; e->gen++; }
+    mutexUnlock(&g_wmtx);
+    free(m);
+    w_start();
+    return 0;
+}
+/* FILE de lectura en memoria */
+typedef struct { uint8_t *b; size_t n, pos; } RMem;
+static int rm_read(void *c, char *buf, int len) {
+    RMem *m = c; size_t k = m->pos < m->n ? m->n - m->pos : 0; if (k > (size_t)len) k = len;
+    memcpy(buf, m->b + m->pos, k); m->pos += k; return (int)k;
+}
+static long rm_seek(void *c, long off, int wh) {
+    RMem *m = c; long np = wh == SEEK_SET ? off : wh == SEEK_CUR ? (long)m->pos + off : (long)m->n + off;
+    if (np < 0) return -1; m->pos = (size_t)np; return np;
+}
+static int rm_close(void *c) { RMem *m = c; free(m->b); free(m); return 0; }
+typedef FILE *(*FunopenFn)(const void *, void *, void *, void *, void *);
+#define FUNOPEN ((FunopenFn)(void (*)(void))funopen)
+#ifndef __NEWLIB__
+FILE *funopen(const void *, int (*)(void *, char *, int), int (*)(void *, const char *, int), long (*)(void *, long, int), int (*)(void *));
+#endif
+static int is_save_path(const char *p) { return !strncmp(p, ROOT "/", sizeof(ROOT)); }
+
+void *compat_fopen(const char *p, const char *m) {
+    FIX(p);
+    if (m && is_save_path(p)) {
+        int plus = strchr(m, '+') != NULL;
+        if (m[0] == 'w' && !plus) {
+            WMem *w = calloc(1, sizeof *w);
+            if (w && strlen(p) < sizeof w->path) {
+                strcpy(w->path, p);
+                FILE *f = FUNOPEN(w, NULL, (void *)wm_write, (void *)wm_seek, (void *)wm_close);
+                if (f) return f;
+            }
+            free(w);
+        } else if (m[0] == 'r' && !plus) {
+            mutexLock(&g_wmtx);
+            WEnt *e = w_find(p);
+            if (e) {
+                if (!e->exists) { mutexUnlock(&g_wmtx); errno = ENOENT; return NULL; }
+                RMem *r = calloc(1, sizeof *r);
+                if (r) { r->n = e->size; r->b = malloc(r->n ? r->n : 1);
+                         if (r->b) { if (r->n) memcpy(r->b, e->data, r->n); mutexUnlock(&g_wmtx);
+                                     FILE *f = FUNOPEN(r, (void *)rm_read, NULL, (void *)rm_seek, (void *)rm_close);
+                                     if (f) return f; free(r->b); free(r); goto real; }
+                         free(r); }
+            }
+            mutexUnlock(&g_wmtx);
+            /* 0.35: leer el archivo entero a memoria y cerrar la SD enseguida. Si el juego deja un FILE de lectura
+               abierto (no cierra), la SD queda bloqueada y escribir el mismo archivo da "errno 5: I/O error"
+               (Backup.sav en las 0.33/0.34). Asi ningun archivo de guardado queda abierto en la SD. */
+            FILE *rf = fopen(p, "rb");
+            if (!rf) { compat_note_missing("archivo", p, m); return NULL; }
+            RMem *r = calloc(1, sizeof *r);
+            if (r && fseek(rf, 0, SEEK_END) == 0) {
+                long sz = ftell(rf);
+                if (sz >= 0 && sz <= 4 * 1024 * 1024 && fseek(rf, 0, SEEK_SET) == 0) {
+                    r->n = (size_t)sz; r->b = malloc(r->n ? r->n : 1);
+                    if (r->b && fread(r->b, 1, r->n, rf) == r->n) {
+                        fclose(rf);
+                        FILE *f = FUNOPEN(r, (void *)rm_read, NULL, (void *)rm_seek, (void *)rm_close);
+                        if (f) return f;
+                        free(r->b); free(r); return fopen(p, m);
+                    }
+                    free(r->b);
+                }
+            }
+            free(r);
+            fseek(rf, 0, SEEK_SET); setvbuf(rf, NULL, _IOFBF, 64 * 1024);
+            return rf;
+        } else w_forget(p);              /* "a", "r+", "w+": que la SD tenga la ultima version y se cambia alli */
+    }
+real:;
+    if (m && m[0] != 'r' && is_save_path(p)) mkdir_parents(p);
+    FILE *f = fopen(p, m);
+    if (f && m && m[0] == 'r') setvbuf(f, NULL, _IOFBF, 64 * 1024);   /* leer la SD en pedazos grandes */
+    if (!f) compat_note_missing("archivo", p, m);
+    return f;
+}
+size_t compat_fwrite(const void *b, size_t s, size_t n, void *f) { return fwrite(b, s, n, mapf(f)); }
+int compat_fflush(void *f) { return f ? fflush(mapf(f)) : fflush(NULL); }
+int compat_fputc(int c, void *f) { return fputc(c, mapf(f)); }
+int compat_ferror(void *f) { return ferror(mapf(f)); }
+int compat_vfprintf(void *f, const char *fmt, va_list ap) { return vfprintf(mapf(f), fmt, ap); }
+int compat_fprintf(void *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(mapf(f), fmt, ap); va_end(ap); return r; }
+/* borrar: si el archivo esta en la cache, se marca borrado (el hilo lo borra de la SD). Si no, se borra de verdad y se
+   recuerda que ya no existe, para que el siguiente borrado del mismo archivo no vuelva a tocar la SD. */
+static int w_remove(const char *p) {
+    if (!is_save_path(p)) return remove(p);
+    mutexLock(&g_wmtx);
+    g_w_rm++;
+    WEnt *e = w_find(p);
+    if (e) {
+        int had = e->exists;
+        if (had) { free(e->data); e->data = NULL; e->size = 0; e->exists = 0; e->dirty = 1; e->gen++; }
+        mutexUnlock(&g_wmtx);
+        if (had) { w_start(); return 0; }
+        errno = ENOENT; return -1;
+    }
+    mutexUnlock(&g_wmtx);
+    int r = remove(p);
+    mutexLock(&g_wmtx);
+    e = w_add(p);
+    if (e && !e->dirty) { e->exists = 0; e->size = 0; }
+    mutexUnlock(&g_wmtx);
+    return r;
+}
+int compat_remove(const char *p) { FIX(p); return w_remove(p); }
+int compat_unlink(const char *p) { FIX(p); return w_remove(p); }
+int compat_rename(const char *a, const char *b) {
+    char x[512]; a = fixpath(a, x, sizeof x); FIX(b);
+    w_forget(a); w_forget(b);
+    mkdir_parents(b);
+    return rename(a, b);
+}
+
+/* ---------- funopen (BSD): el juego abre sus assets asi (AAsset + funciones de leer/mover/cerrar) ---------- */
+#ifndef __NEWLIB__
+FILE *funopen(const void *, int (*)(void *, char *, int), int (*)(void *, const char *, int), long (*)(void *, long, int), int (*)(void *));
+#endif
+FILE *compat_funopen(const void *c, void *rd, void *wr, void *sk, void *cl) {
+    /* se llama por un puntero generico: todos los argumentos son punteros (mismo ABI), y asi no importa cual tipo
+       exacto declare newlib para las funciones de leer/mover (int o size_t, long o long long son 64 bits igual) */
+    FILE *(*fo)(const void *, void *, void *, void *, void *) = (FILE *(*)(const void *, void *, void *, void *, void *))(void (*)(void))funopen;
+    FILE *f = fo(c, rd, wr, sk, cl);
+    static int n; if (!f || n++ < 3) plog("funopen -> %p", (void *)f);
+    return f;
+}
+
+/* ---------- open: banderas de Linux/bionic -> newlib ---------- */
+int compat_open(const char *p, int fl, ...) {
+    FIX(p);
+    if (is_save_path(p)) { if (fl & 0x243) w_forget(p); else w_flush_path(p); if (fl & 0x40) mkdir_parents(p); }
+    int nf = fl & 3;
+    if (fl & 0x40) nf |= O_CREAT;
+    if (fl & 0x80) nf |= O_EXCL;
+    if (fl & 0x200) nf |= O_TRUNC;
+    if (fl & 0x400) nf |= O_APPEND;
+    int fd = open(p, nf, 0644);
+    if (fd < 0) compat_note_missing("archivo (open)", p, (fl & 3) ? "escritura" : "lectura");
+    return fd;
+}
+static Mutex g_pread_mtx;
+long compat_pread64(int fd, void *buf, size_t n, long off) {
+    mutexLock(&g_pread_mtx);
+    off_t cur = lseek(fd, 0, SEEK_CUR);
+    long r = -1;
+    if (lseek(fd, off, SEEK_SET) >= 0) r = read(fd, buf, n);
+    lseek(fd, cur, SEEK_SET);
+    mutexUnlock(&g_pread_mtx);
+    return r;
+}
+
+/* struct stat de bionic arm64 (128 bytes) */
+int compat_stat(const char *p, void *out) {
+    FIX(p);
+    if (is_save_path(p)) w_flush_path(p);
+    struct stat s;
+    if (stat(p, &s)) return -1;
+    uint8_t *o = out; memset(o, 0, 128);
+    uint32_t mode = (uint32_t)(S_ISDIR(s.st_mode) ? 040755 : 0100644);
+    uint32_t one = 1; int32_t bs = 4096;
+    int64_t size = s.st_size, blocks = (s.st_size + 511) / 512, t = (int64_t)s.st_mtime;
+    memcpy(o + 16, &mode, 4); memcpy(o + 20, &one, 4);
+    memcpy(o + 48, &size, 8); memcpy(o + 56, &bs, 4); memcpy(o + 64, &blocks, 8);
+    memcpy(o + 72, &t, 8); memcpy(o + 88, &t, 8); memcpy(o + 104, &t, 8);
+    return 0;
+}
+
+/* dirent de bionic: ino u64, off i64, reclen u16, type u8, name[256] */
+void *compat_opendir(const char *p) { FIX(p); compat_wcache_flush_all(); return opendir(p); }
+static __thread uint8_t t_dent[280];
+void *compat_readdir(void *d) {
+    struct dirent *e = readdir((DIR *)d);
+    if (!e) return NULL;
+    memset(t_dent, 0, sizeof t_dent);
+    uint16_t rl = sizeof t_dent;
+    t_dent[18] = (e->d_type == DT_DIR) ? 4 : 8;
+    memcpy(t_dent + 16, &rl, 2);
+    strncpy((char *)t_dent + 19, e->d_name, 255);
+    return t_dent;
+}
+
+/* ---------- memoria ---------- */
+int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; *out = p; return 0; }
+void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
+    (void)a; (void)prot; (void)off;
+    if (!(fl & 0x20) || fd != -1) { plog("mmap: solo anonimo (fl=0x%x fd=%d)", fl, fd); return (void *)-1; }
+    void *p = memalign(0x1000, (len + 0xfff) & ~0xfffu);
+    if (!p) return (void *)-1;
+    memset(p, 0, len);
+    return p;
+}
+
+/* ---------- tiempo ---------- */
+typedef struct { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; long tm_gmtoff; const char *tm_zone; } BTm;
+static __thread BTm t_tm;
+void *compat_localtime(const time_t *t) {
+    struct tm *r = localtime(t);
+    if (!r) return NULL;
+    memcpy(&t_tm, r, 9 * sizeof(int));
+    t_tm.tm_gmtoff = 0; t_tm.tm_zone = "UTC";
+    return &t_tm;
+}
+size_t compat_strftime(char *s, size_t n, const char *fmt, const BTm *b) {
+    struct tm t; memset(&t, 0, sizeof t);
+    memcpy(&t, b, 9 * sizeof(int));
+    return strftime(s, n, fmt, &t);
+}
+typedef struct { long sec, nsec; } BTs;
+int compat_clock_gettime(int id, BTs *ts) {
+    if (id == 0 || id == 5) {                 /* REALTIME */
+        ts->sec = (long)time(NULL); ts->nsec = 0; return 0;
+    }
+    u64 ns = armTicksToNs(armGetSystemTick());  /* MONOTONIC, BOOTTIME, CPU... */
+    ts->sec = (long)(ns / 1000000000ull); ts->nsec = (long)(ns % 1000000000ull);
+    return 0;
+}
+int compat_nanosleep(const BTs *r, BTs *rem) { svcSleepThread((s64)r->sec * 1000000000ll + r->nsec); if (rem) rem->sec = rem->nsec = 0; return 0; }
+int compat_usleep(unsigned us) { svcSleepThread((s64)us * 1000); return 0; }
+unsigned compat_sleep(unsigned s) { svcSleepThread((s64)s * 1000000000ll); return 0; }
+int compat_sched_yield(void) { svcSleepThread(0); return 0; }
+long compat_gettid(void) { return (long)(uintptr_t)threadGetSelf(); }
+long compat_sysconf(int n) {
+    switch (n) {
+        case 39: case 40: return 4096;      /* _SC_PAGESIZE */
+        case 96: case 97: { u64 m = 0; svcGetInfo(&m, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+                            int n = __builtin_popcountll(m & 0xf); return n ? n : 3; }   /* 4 desde el forwarder */
+        case 98: case 99: return 262144;    /* paginas: ~1 GB */
+        default: return -1;
+    }
+}
+/* syscall: el juego solo usa gettid (178, para __cxa_guard) y rt_sigprocmask (135). */
+long compat_syscall(long n, ...) {
+    if (n == 178) return compat_gettid();
+    if (n == 135) return 0;
+    plog("syscall(%ld) no soportado", n);
+    return -1;
+}
+int compat_strerror_r(int e, char *buf, size_t n) { if (n) { strncpy(buf, strerror(e), n - 1); buf[n - 1] = 0; } return 0; }
+
+/* TLS de Android: el codigo del juego lee el "stack guard" en TPIDR_EL0+0x28 (ranura 5 de bionic). En la Switch
+   TPIDR_EL0 vale 0 (libnx usa TPIDRRO_EL0), por eso fallaba con far=0x28. Cada hilo que corre codigo del juego
+   necesita su propio bloque de ranuras. */
+static uint64_t g_main_tls[16];
+void compat_tls_setup(void) {
+    uint64_t *t = g_main_tls;
+    static int main_done;
+    if (main_done) { t = calloc(16, sizeof(uint64_t)); if (!t) return; } else main_done = 1;
+    t[1 + 1] = (uint64_t)compat_gettid();     /* ranura 1: id del hilo */
+    t[1 + 5] = compat_stack_guard;           /* ranura 5: stack guard (el mismo valor que __stack_chk_guard) */
+    uint64_t v = (uint64_t)(uintptr_t)(t + 1); /* TPIDR_EL0 apunta a la ranura 0; la -1 queda antes */
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(v));
+}
+long compat_zero(void) { return 0; }
+long compat_minus1(void) { return -1; }
+
+/* ---------- salida / errores ---------- */
+/* ---------- llamadas directas al sistema de Linux (svc #0) que trae el .so (el codigo del mod), ver so_patch_svc ---------- */
+long compat_read(int fd, void *buf, size_t n);
+long compat_write(int fd, const void *buf, size_t n);
+int compat_close(int fd);
+long compat_linux_svc(long a0, long a1, long a2, long a3, long a4, long a5, long nr) {
+    long r;
+    switch (nr) {
+    case 34: { const char *p = (const char *)a1; FIX(p); r = mkdir(p, 0777) ? -errno : 0; break; }      /* mkdirat */
+    case 56: r = compat_open((const char *)a1, (int)a2, (int)a3); if (r < 0) r = -errno; break;          /* openat */
+    case 63: r = compat_read((int)a0, (void *)a1, (size_t)a2); if (r < 0) r = -errno; break;             /* read */
+    case 64: r = compat_write((int)a0, (const void *)a1, (size_t)a2); if (r < 0) r = -errno; break;      /* write */
+    case 57: r = compat_close((int)a0); if (r < 0) r = -errno; break;                                    /* close */
+    case 226: r = 0; break;                                                                              /* mprotect */
+    case 93: case 94: plog("syscall directo: exit(%ld)", a0); guard_fail("exit (syscall directo)");
+    default: r = -38; break;                                                                             /* ENOSYS */
+    }
+    static int n; if (n++ < 24) plog("syscall directo %ld (%lx, %lx, %lx) -> %ld", nr, a0, a1, a2, r);
+    (void)a3; (void)a4; (void)a5;
+    return r;
+}
+
+void compat_exit(int c) { plog("el juego llamo exit(%d)", c); guard_fail("exit"); }
+void compat__exit(int c) { plog("el juego llamo _exit(%d)", c); guard_fail("_exit"); }
+void compat_abort(void) { guard_fail("abort"); }
+uint64_t g_game_base;
+void compat___stack_chk_fail(void) {
+    uint64_t lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
+    plog("__stack_chk_fail llamado desde +0x%lx", (unsigned long)(lr - g_game_base));
+    guard_fail("__stack_chk_fail (pila corrompida)");
+}
+void compat___assert2(const char *f, int l, const char *fn, const char *e) { plog("ASSERT %s:%d %s: %s", f, l, fn, e); guard_fail("assert"); }
+int compat___android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    char b[768]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    plog("[A%d:%s] %s", prio, tag ? tag : "", b); return 0;
+}
+void compat___android_log_assert(const char *cond, const char *tag, const char *fmt, ...) {
+    char b[768] = ""; if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap); }
+    plog("[ASSERT:%s] %s (%s)", tag ? tag : "", b, cond ? cond : ""); guard_fail("__android_log_assert");
+}
+void compat_android_set_abort_message(const char *m) { plog("abort_message: %s", m ? m : "(null)"); }
+int compat___cxa_atexit(void *f, void *a, void *d) { (void)f; (void)a; (void)d; return 0; }
+void compat___cxa_finalize(void *d) { (void)d; }
+int compat___cxa_thread_atexit_impl(void *f, void *a, void *d) { (void)f; (void)a; (void)d; return 0; }
+int compat___system_property_get(const char *n, char *v) { (void)n; v[0] = 0; return 0; }
+unsigned compat_arc4random(void) { unsigned r; randomGet(&r, 4); return r; }
+void compat_arc4random_buf(void *b, size_t n) { randomGet(b, n); }
+unsigned compat_arc4random_uniform(unsigned up) { return up ? compat_arc4random() % up : 0; }
+
+/* ======================= hilos (pthread de bionic -> libnx) ======================= */
+/* Todos los tipos de bionic arrancan en ceros; guardamos el objeto de libnx a partir del byte 8 (cabe en 40/48/32 bytes). */
+#define MTX(m) ((Mutex *)((char *)(m) + 8))
+#define RMTX(m) ((RMutex *)((char *)(m) + 8))
+#define IS_REC(m) ((((*(unsigned *)(m)) >> 14) & 3) == 1)
+
+int compat_pthread_mutexattr_init(void *a) { *(int *)a = 0; return 0; }
+int compat_pthread_mutexattr_settype(void *a, int t) { *(int *)a = t; return 0; }
+int compat_pthread_mutexattr_destroy(void *a) { (void)a; return 0; }
+int compat_pthread_mutex_init(void *m, const void *a) { memset(m, 0, 40); if (a) *(unsigned *)m = (unsigned)(*(const int *)a & 3) << 14; return 0; }
+int compat_pthread_mutex_destroy(void *m) { (void)m; return 0; }
+/* 0.29: CAUSA de la carga infinita. El juego bloquea el candado de la pantalla de carga (+0x448f6d4) en su hilo
+   principal (+0x399524) y lo SUELTA OTRO HILO (+0x39c2e8, el que arma el mundo, al terminar). En Android (bionic) un
+   mutex normal se puede soltar desde cualquier hilo. El Mutex de libnx no: solo su dueno puede soltarlo (el kernel
+   rechaza el svcArbitrateUnlock de otro hilo sin avisar), asi que el candado se quedaba cerrado para siempre y el
+   bucle de carga (+0x39f41c, su pthread_mutex_trylock en +0x39f754) nunca avanzaba: [0x6c]=0 en el log de la 0.28.
+   Ahora los mutex normales son como los de bionic/Linux: una palabra (0 libre, 1 tomado, 2 tomado con esperas) y
+   svcWaitForAddress/svcSignalToAddress, sin dueno. Los recursivos siguen con RMutex de libnx. Las variables de
+   condicion pasan a un contador + las mismas llamadas, para que sirvan con este mutex. */
+#define FX(m) ((volatile int *)((char *)(m) + 8))
+static void fx_lock(volatile int *w) {
+    int c = 0;
+    if (__atomic_compare_exchange_n(w, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    if (c != 2) c = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE);
+    while (c != 0) {
+        svcWaitForAddress((void *)w, ArbitrationType_WaitIfEqual, 2, 100000000ll);   /* 100 ms tope, por si acaso */
+        c = __atomic_exchange_n(w, 2, __ATOMIC_ACQUIRE);
+    }
+}
+static int fx_trylock(volatile int *w) {
+    int c = 0;
+    return __atomic_compare_exchange_n(w, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static void fx_unlock(volatile int *w) {
+    if (__atomic_exchange_n(w, 0, __ATOMIC_RELEASE) == 2) svcSignalToAddress((void *)w, SignalType_Signal, 0, 1);
+}
+int compat_pthread_mutex_lock(void *m) { if (IS_REC(m)) rmutexLock(RMTX(m)); else fx_lock(FX(m)); return 0; }
+int compat_pthread_mutex_unlock(void *m) { if (IS_REC(m)) rmutexUnlock(RMTX(m)); else fx_unlock(FX(m)); return 0; }
+int compat_pthread_mutex_trylock(void *m) { return (IS_REC(m) ? rmutexTryLock(RMTX(m)) : fx_trylock(FX(m))) ? 0 : EBUSY; }
+static void any_unlock(void *m, unsigned *rec_depth) {
+    if (IS_REC(m)) { RMutex *r = RMTX(m); unsigned n = r->counter; *rec_depth = n; for (unsigned i = 0; i < n; i++) rmutexUnlock(r); }
+    else fx_unlock(FX(m));
+}
+static void any_lock(void *m, unsigned rec_depth) {
+    if (IS_REC(m)) { for (unsigned i = 0; i < (rec_depth ? rec_depth : 1); i++) rmutexLock(RMTX(m)); }
+    else fx_lock(FX(m));
+}
+
+/* variable de condicion: contador de avisos en +8; flag "reloj monotonico" en +4 */
+#define CSEQ(c) ((volatile int *)((char *)(c) + 8))
+int compat_pthread_condattr_init(void *a) { *(int *)a = 0; return 0; }
+int compat_pthread_condattr_setclock(void *a, int clk) { *(int *)a = clk; return 0; }
+int compat_pthread_condattr_destroy(void *a) { (void)a; return 0; }
+int compat_pthread_cond_init(void *c, const void *a) { memset(c, 0, 48); if (a) ((int *)c)[1] = *(const int *)a; return 0; }
+int compat_pthread_cond_destroy(void *c) { (void)c; return 0; }
+int compat_pthread_cond_signal(void *c) { __atomic_add_fetch(CSEQ(c), 1, __ATOMIC_SEQ_CST); svcSignalToAddress((void *)CSEQ(c), SignalType_Signal, 0, 1); return 0; }
+int compat_pthread_cond_broadcast(void *c) { __atomic_add_fetch(CSEQ(c), 1, __ATOMIC_SEQ_CST); svcSignalToAddress((void *)CSEQ(c), SignalType_Signal, 0, -1); return 0; }
+/* espera hasta 'ns' (o sin tope si ns < 0); 0 = despertado (o espurio), 110 = se acabo el tiempo */
+static int cond_wait_ns(void *c, void *m, long long ns) {
+    int seq = __atomic_load_n(CSEQ(c), __ATOMIC_SEQ_CST);
+    unsigned depth = 0;
+    any_unlock(m, &depth);
+    Result r = svcWaitForAddress((void *)CSEQ(c), ArbitrationType_WaitIfEqual, seq, ns < 0 ? -1 : ns);
+    any_lock(m, depth);
+    return (r == KERNELRESULT(TimedOut)) ? 110 : 0;
+}
+extern volatile int g_game_thread_dead;
+int compat_pthread_cond_wait(void *c, void *m) {
+    /* tramos de 200 ms: si un hilo del juego se paro (import que falta), el que espera no se cuelga.
+       Despertar de mas esta permitido en pthread (el juego vuelve a revisar su condicion). */
+    int r = cond_wait_ns(c, m, 200000000ll);
+    if (r == 110 && g_game_thread_dead) { unsigned d = 0; any_unlock(m, &d); guard_fail("esperaba a un hilo del juego que se detuvo"); }
+    return 0;
+}
+int compat_pthread_cond_timedwait(void *c, void *m, const BTs *abs) {
+    int clk = ((int *)c)[1];
+    long long now, tgt = (long long)abs->sec * 1000000000ll + abs->nsec;
+    if (clk == 1) now = (long long)armTicksToNs(armGetSystemTick()); else now = (long long)time(NULL) * 1000000000ll;
+    long long d = tgt - now; if (d < 0) d = 0;
+    return cond_wait_ns(c, m, d);
+}
+
+/* sem_t de bionic arm64 = 16 bytes (count + 3 int reservados); Semaphore de libnx tambien 16. Antes se borraban 32. */
+_Static_assert(sizeof(Semaphore) <= 16, "Semaphore no cabe en sem_t");
+int compat_sem_init(void *s, int sh, unsigned v) { (void)sh; memset(s, 0, 16); semaphoreInit((Semaphore *)s, v); return 0; }
+int compat_sem_post(void *s) { semaphoreSignal((Semaphore *)s); return 0; }
+int compat_sem_wait(void *s) { semaphoreWait((Semaphore *)s); return 0; }
+
+/* rwlock: exclusivo y recursivo (simple y seguro; sin lectores simultaneos) */
+int compat_pthread_rwlock_rdlock(void *l) { rmutexLock(RMTX(l)); return 0; }
+int compat_pthread_rwlock_wrlock(void *l) { rmutexLock(RMTX(l)); return 0; }
+int compat_pthread_rwlock_unlock(void *l) { rmutexUnlock(RMTX(l)); return 0; }
+
+/* claves por hilo */
+#define MAXKEYS 64
+static int g_key_used[MAXKEYS];
+static __thread void *t_key_val[MAXKEYS];
+static Mutex g_key_mtx;
+int compat_pthread_key_create(unsigned *k, void (*d)(void *)) {
+    (void)d; mutexLock(&g_key_mtx);
+    for (unsigned i = 0; i < MAXKEYS; i++) if (!g_key_used[i]) { g_key_used[i] = 1; *k = i; mutexUnlock(&g_key_mtx); return 0; }
+    mutexUnlock(&g_key_mtx); return EAGAIN;
+}
+int compat_pthread_key_delete(unsigned k) { if (k < MAXKEYS) g_key_used[k] = 0; return 0; }
+int compat_pthread_setspecific(unsigned k, const void *v) { if (k >= MAXKEYS) return EINVAL; t_key_val[k] = (void *)v; return 0; }
+void *compat_pthread_getspecific(unsigned k) { return k < MAXKEYS ? t_key_val[k] : NULL; }
+
+static RMutex g_once_mtx;
+int compat_pthread_once(int *o, void (*f)(void)) {
+    rmutexLock(&g_once_mtx);
+    if (!*o) { *o = 1; f(); }
+    rmutexUnlock(&g_once_mtx);
+    return 0;
+}
+
+/* hilos: pthread_t es un puntero a ThRec */
+typedef struct ThRec { Thread t; void *(*fn)(void *); void *arg; void *ret; int detached, started; } ThRec;
+static ThRec g_main_rec;
+static __thread ThRec *t_self;
+/* hilos vivos, para ver donde esta cada uno si el juego se queda esperando */
+#define MAXLIVE 160
+static ThRec *g_live[MAXLIVE];
+static Mutex g_live_mtx;
+static void live_set(ThRec *r, int on) {
+    mutexLock(&g_live_mtx);
+    for (int i = 0; i < MAXLIVE; i++) if (on ? !g_live[i] : g_live[i] == r) { g_live[i] = on ? r : NULL; break; }
+    mutexUnlock(&g_live_mtx);
+}
+/* Pausa cada hilo un instante, copia pc/lr y la cadena de llamadas (fp) y lo reanuda. Nada de plog ni malloc
+   mientras hay uno pausado (podria tener tomado el candado del log o de malloc). */
+void compat_sample_threads(uint64_t base, uint64_t size, int reps) {
+    /* cada hilo: pc y la cadena de llamadas (solo las direcciones dentro del juego, hasta 12) */
+    #define NFR 12
+    static struct { uint64_t fn, pc, fr[NFR]; int ok, nfr; } out[MAXLIVE * 4];
+    int n = 0;
+    for (int rep = 0; rep < reps; rep++) {
+        mutexLock(&g_live_mtx);
+        for (int i = 0; i < MAXLIVE && n < MAXLIVE * 4; i++) {
+            ThRec *r = g_live[i];
+            if (!r) continue;
+            /* repeticiones: solo el hilo principal del juego (android_app_entry), para ver varias partes de su cuadro */
+            if (rep && (uint64_t)(uintptr_t)r->fn != base + 0x423274) continue;
+            memset(&out[n], 0, sizeof out[n]);
+            out[n].fn = (uint64_t)(uintptr_t)r->fn;
+            if (R_SUCCEEDED(threadPause(&r->t))) {
+                ThreadContext c;
+                if (R_SUCCEEDED(threadDumpContext(&c, &r->t))) {
+                    out[n].ok = 1; out[n].pc = c.pc.x;
+                    uint64_t lo = (uint64_t)(uintptr_t)r->t.stack_mirror, hi = lo + r->t.stack_sz, fp = c.fp;
+                    if (c.lr >= base && c.lr < base + size) out[n].fr[out[n].nfr++] = c.lr;
+                    for (int k = 0; k < 64 && out[n].nfr < NFR && fp >= lo && fp + 16 <= hi && !(fp & 7); k++) {
+                        const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
+                        if (f[1] >= base && f[1] < base + size) out[n].fr[out[n].nfr++] = f[1];
+                        if (f[0] <= fp) break;
+                        fp = f[0];
+                    }
+                }
+                threadResume(&r->t);
+            }
+            n++;
+        }
+        mutexUnlock(&g_live_mtx);
+        if (rep + 1 < reps) svcSleepThread(37000000);   /* 37 ms: cae en distintas partes del cuadro */
+    }
+#define OFS(a) ((a) >= base && (a) < base + size ? (unsigned long)((a) - base) : 0ul)
+    plog("== donde esta cada hilo (pc +0 = fuera del juego: nuestro codigo o NVK) ==");
+    for (int i = 0; i < n; i++) {
+        if (!out[i].ok) { plog("  hilo +0x%lx: no se pudo leer", OFS(out[i].fn)); continue; }
+        char b[400]; int k = snprintf(b, sizeof b, "  hilo +0x%lx pc +0x%lx | juego:", OFS(out[i].fn), OFS(out[i].pc));
+        for (int j = 0; j < out[i].nfr && k < (int)sizeof b - 12; j++) k += snprintf(b + k, sizeof b - k, " %lx", OFS(out[i].fr[j]));
+        plog("%s", b);
+    }
+#undef OFS
+}
+
+/* Estado del bucle de la pantalla de carga del juego (funcion +0x39f41c; el juego la llama en +0x2e89e4 y, cuando
+   vuelve, llama a ANDROID_GameLoaded). Ese bucle tiene fases guardadas en su pila: [sp+0x24] (ya empezo a cargar el
+   mundo), [sp+0x20] (esperando que el mundo este listo), [sp+0x14], [sp+0x18] (vueltas), [sp+0x1c] (tiempo),
+   [sp+0x58] (seguir en el bucle). Se busca su marco en la cadena fp del hilo principal (el registro cuya direccion de
+   vuelta es +0x2e89e8) y se copian esas palabras. sp = fp - 0x180 (prologo: add x29, sp, #0x180). */
+void compat_dump_loadloop(uint64_t base, uint64_t size) {
+    uint32_t w[24]; int found = 0, ok = 0; uint64_t pcs[8]; int npc = 0;
+    for (int rep = 0; rep < 8; rep++) {
+        mutexLock(&g_live_mtx);
+        for (int i = 0; i < MAXLIVE; i++) {
+            ThRec *r = g_live[i];
+            if (!r || (uint64_t)(uintptr_t)r->fn != base + 0x423274) continue;
+            if (R_SUCCEEDED(threadPause(&r->t))) {
+                ThreadContext c;
+                if (R_SUCCEEDED(threadDumpContext(&c, &r->t))) {
+                    ok = 1;
+                    uint64_t lo = (uint64_t)(uintptr_t)r->t.stack_mirror, hi = lo + r->t.stack_sz, fp = c.fp, inner = 0;
+                    for (int k = 0; k < 64 && fp >= lo && fp + 16 <= hi && !(fp & 7); k++) {
+                        const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
+                        if (!inner && f[1] >= base && f[1] < base + size) inner = f[1];
+                        if (f[1] == base + 0x2e89e8) {
+                            uint64_t sp = fp - 0x180;
+                            if (sp + 0x10 >= lo && sp + 0x70 <= hi) { memcpy(w, (const void *)(uintptr_t)(sp + 0x10), sizeof w); found = 1; }
+                            break;
+                        }
+                        if (f[0] <= fp) break;
+                        fp = f[0];
+                    }
+                    if (npc < 8) pcs[npc++] = inner ? inner - base : 0;
+                }
+                threadResume(&r->t);
+            }
+        }
+        mutexUnlock(&g_live_mtx);
+        svcSleepThread(29000000);
+    }
+    const uint8_t *g = (const uint8_t *)(uintptr_t)base;
+    plog("== bucle de carga del juego ==");
+    if (!ok) { plog("  no se pudo leer el hilo principal"); return; }
+    if (!found) plog("  el hilo principal NO esta en el bucle de carga (+0x39f41c): ya salio de la pantalla de carga");
+    else plog("  fase: [0x24]=%u (mundo pedido) [0x20]=%u (esperando mundo) [0x14]=%u [0x18]=%u vueltas [0x1c]=%u tiempo [0x58]=%u seguir [0x10]=%u [0x50]=%u [0x5c]=%u [0x60]=%u [0x64]=%u [0x6c]=%u",
+              w[5], w[4], w[1], w[2], w[3], w[18], w[0], w[16], w[19], w[20], w[21], w[23]);
+    plog("  modo +0x448f2f8=%u  +0x5dbe48=%u  +0x448f908=%u  HQ listo=%u",
+         *(const uint32_t *)(g + 0x448f2f8), g[0x5dbe48], g[0x448f908], *(const uint32_t *)(g + 0x5f06c8));
+    char b[200]; int k = snprintf(b, sizeof b, "  a donde llama el bucle:");
+    for (int i = 0; i < npc && k < (int)sizeof b - 10; i++) k += snprintf(b + k, sizeof b - k, " %lx", (unsigned long)pcs[i]);
+    plog("%s", b);
+}
+
+static void th_entry(void *p) {
+    ThRec *r = p; t_self = r; compat_tls_setup();
+    live_set(r, 1);
+    /* el juego crea y termina grupos de hilos todo el tiempo al cargar: solo se anotan los primeros (cada linea es
+       una escritura en la SD que compite con la carga) */
+    static int nlog; int lg = __atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 40;
+    if (lg) plog("hilo del juego empieza: %p", (void *)r->fn);
+    r->ret = r->fn(r->arg);
+    live_set(r, 0);
+    if (lg) plog("hilo del juego termino: %p", (void *)r->fn);
+}
+
+/* pthread_attr_t de bionic arm64 (64 bytes): flags u32 @0, stack_base @8, stack_size @16 */
+/* pthread_attr_t de bionic arm64 mide 56 bytes (no 64): escribir 64 pisaba el "stack guard" del juego, que lo tiene
+   justo despues en la pila (+0x398ab0: attr en sp, guard en sp+0x38) -> __stack_chk_fail al crear sus hilos de trabajo */
+int compat_pthread_attr_init(void *a) { memset(a, 0, 56); *(size_t *)((char *)a + 16) = 1 << 20; return 0; }
+int compat_pthread_attr_destroy(void *a) { (void)a; return 0; }
+int compat_pthread_attr_setstacksize(void *a, size_t s) { *(size_t *)((char *)a + 16) = s; return 0; }
+int compat_pthread_attr_setdetachstate(void *a, int st) { if (st) *(unsigned *)a |= 1; else *(unsigned *)a &= ~1u; return 0; }
+
+int compat_pthread_create(unsigned long *out, const void *a, void *(*fn)(void *), void *arg) {
+    size_t stack = 1 << 20; int det = 0;
+    if (a) { stack = *(const size_t *)((const char *)a + 16); det = *(const unsigned *)a & 1; }
+    /* Las pilas de libnx salen del mismo heap que malloc: si un hilo del juego se pasa de su pila, pisa memoria
+       de malloc sin avisar. Minimo 4 MB (Android da 1 MB, pero su pila tiene pagina de guarda y la de libnx no). */
+    if (stack < (4u << 20)) stack = 4u << 20;
+    stack = (stack + 0xfff) & ~(size_t)0xfff;
+    ThRec *r = calloc(1, sizeof *r);
+    if (!r) return EAGAIN;
+    r->fn = fn; r->arg = arg; r->detached = det;
+    static int next_core;
+    u64 mask = 0; svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0); mask &= 0xf;
+    int core = -2;
+    if (mask) { do { next_core = (next_core + 1) & 3; } while (!(mask & (1u << next_core))); core = next_core; }
+    if (R_FAILED(threadCreate(&r->t, th_entry, r, NULL, stack, 0x2C, core))) { free(r); return EAGAIN; }
+    if (R_FAILED(threadStart(&r->t))) { threadClose(&r->t); free(r); return EAGAIN; }
+    r->started = 1;
+    *out = (unsigned long)(uintptr_t)r;
+    return 0;
+}
+int compat_pthread_join(unsigned long th, void **ret) {
+    ThRec *r = (ThRec *)(uintptr_t)th;
+    if (!r || !r->started) return EINVAL;
+    threadWaitForExit(&r->t); threadClose(&r->t);
+    if (ret) *ret = r->ret;
+    free(r);
+    return 0;
+}
+int compat_pthread_detach(unsigned long th) { ThRec *r = (ThRec *)(uintptr_t)th; if (r) r->detached = 1; return 0; }
+unsigned long compat_pthread_self(void) { return (unsigned long)(uintptr_t)(t_self ? t_self : &g_main_rec); }
+int compat_pthread_equal(unsigned long a, unsigned long b) { return a == b; }
+int compat_pthread_setname_np(unsigned long t, const char *n) { (void)t; (void)n; return 0; }

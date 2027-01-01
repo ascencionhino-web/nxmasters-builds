@@ -1,0 +1,204 @@
+PAYBACK 3 (ANDROID) EN NINTENDO SWITCH - AVANCE COMPLETO
+==========================================================
+Rama: payback3 del repo ascencionhino-web/ocarina-nx (no toca Ocarina ni otras ramas).
+Port: Ascencion H.O - Grupo NXMASTER.
+Ultima version: 0.55 (25-dic-2026). Estado: JUGABLE; port PAUSADO por ahora a peticion del usuario.
+
+Este archivo junta todo lo que se hizo, por que, lo que se sabe del juego y lo que falta.
+Hay que leerlo antes de seguir trabajando en el port.
+
+
+1. COMO FUNCIONA EL PORT
+------------------------
+- No se emula nada: el juego de Android ya es codigo ARM64. Un payback3.nro (libnx/devkitA64)
+  carga el libpayback3.so original del APK tal cual (cargador ELF propio), resuelve sus imports
+  con funciones nuestras y lo arranca como si fuera Android (GameActivity falso).
+- Graficos: el Vulkan del juego va directo a Mesa NVK (mesa-switch), igual que FH2 y Ocarina.
+- Sonido: OpenSL ES del juego -> audout de la Switch (48000 Hz, 2 canales).
+- Java no existe: jni_fake.c contesta cada metodo de Java que pide el juego (con los valores
+  que da el Java real del APK, sacados de classes.dex / classes2.dex).
+- Controles: el juego de Android SOLO tiene controles tactiles (de teclas solo atiende "Atras").
+  Los botones de la Switch "tocan" la pantalla en el lugar de cada control.
+
+Reglas del proyecto (del usuario):
+- No subir datos del juego a GitHub (.apk, .so, .obb, assets).
+- No tocar deko3d-wip ni otras ramas.
+- El usuario copia a la SD a mano: darle los archivos con la ruta exacta, no comandos de copia.
+- No gastar pruebas sin fundamento; buscar la causa real; verificar antes de entregar.
+  Meter dos arreglos por prueba cuando se pueda. Esperar el log de la prueba actual.
+
+
+2. ARCHIVOS EN LA SD
+--------------------
+sdmc:/switch/payback3/payback3.nro      el port (lo unico que se reemplaza en cada version)
+sdmc:/switch/payback3/libpayback3.so    el .so del APK (lib/arm64-v8a)
+sdmc:/switch/payback3/assets/           assets del APK
+sdmc:/switch/payback3/fs/               "disco" de Android (partida, cache). NO borrar entre versiones.
+sdmc:/switch/payback3/log.txt           log del port (lo que hay que mandar en cada prueba)
+sdmc:/switch/payback3/mesa_log.txt      log de Mesa/NVK
+sdmc:/switch/payback3/captura_*.bmp     capturas automaticas (carga y menu)
+sdmc:/switch/payback3/botones.txt       (opcional) posiciones cambiadas de los botones y opacidad
+sdmc:/switch/payback3/opciones.ini      forwarder=0 desactiva el icono del menu HOME
+
+Compilar: GitHub Actions de la rama payback3 (artefacto "payback3-nro").
+Revision rapida de sintaxis en la sesion:
+  clang -fsyntax-only -Werror=implicit-function-declaration --target=aarch64-linux-gnu -D__SWITCH__
+        -I<libnx>/nx/include -I. -I../forwarder/source -I<fakeinc2> -isystem <fakeinc> ... archivo.c
+
+
+3. ARCHIVOS DEL CODIGO (payback3/source)
+----------------------------------------
+loader.c/h      cargador ELF64 (segmentos, RELR/RELA/JMPREL, stubs), so_patch_svc, so_patch_word,
+                so_patch_bl / so_patch_b (cambian una instruccion por un salto a codigo nuestro).
+plat_switch.c   reserva y mapea la imagen del .so (~83 MB) con memoria de codigo.
+compat.c        bionic -> newlib/libnx (pthread, archivos en sdmc:/switch/payback3/fs, tiempo, TLS).
+linux_svc.s     llamadas directas al sistema (svc #0) del codigo del mod, redirigidas.
+android.c       ALooper, AConfiguration, AAssetManager, ventana 1280x720, sensores.
+sl.c            OpenSL ES -> audout.
+jni_fake.c/h    JavaVM/JNIEnv falsos y las respuestas de cada metodo Java.
+jni_trace.s     rastreo de llamadas JNI (jni> ...).
+vulkan_bridge.c todo el puente Vulkan -> NVK: formatos, liberacion aplazada, tonemap/exposicion,
+                imagenes SRGB propias, capturas, cache de pipelines en la SD, estadisticas por cuadro.
+input.c         pantalla tactil, botones fisicos -> toques, opacidad de los controles, apuntar.
+dc_wrap.s       ganchos en ensamblador: DisplayControls, primitivo de vertices del HUD (+0x24ce30)
+                y funcion de sprites del HUD (+0x24d374).
+main.c          arranque, parches al .so, bucle principal, log de dinero/monedas.
+fwd_install.c   forwarder al menu HOME (4 nucleos), como FH2.
+
+
+4. HISTORIAL DE VERSIONES (que se arreglo y por que)
+----------------------------------------------------
+0.1   Cargador ELF + compat bionic + JNI falso (probado en PC contra el .so real).
+0.2   TLS de bionic (TPIDR_EL0) y JNI minimo para JNI_OnLoad.
+0.3   Salida sin error, forwarder al menu HOME y 4 nucleos. Icono y creditos de 5 s.
+0.4   Arranca el juego (GameActivity falso, assets desde la SD).
+0.5-0.9  JNI completo para el hilo del juego, rastreo, manejador de errores, pilas de 4 MB.
+0.10  Vulkan del juego sobre NVK (+ zlib y zstd para NVK).
+0.11  Formato SRGB de pantalla anunciado (si no, el juego dice "dispositivo no soportado").
+0.12-0.15  Log de errores, funopen real para assets, svc directos del mod redirigidos,
+      tamanos reales de pthread_attr_t (56) y sem_t (16) de bionic, lectura de assets con buffer.
+0.16  Pantalla tactil y sonido (OpenSL -> audout).
+0.17  Envios a la GPU y compilacion de pipelines de uno en uno; log de Mesa.
+0.18  Aviso de privacidad resuelto (GAME_OnlinePermissionNotRequired) y cache de pipelines en la SD
+      (desde la 2a vez casi no compila; como FH2).
+0.19  getRefreshRate/densidad/ppi reales e idioma "es".
+0.20  robustBufferAccess (lecturas fuera de buffer = 0, como Android).
+0.21  GAME_Vsync en cada vuelta y GAME_SetRefreshRate(60) como hace Java.
+0.22-0.28  "GPU perdida" (mmu fault): memoria/imagenes liberadas con trabajo en vuelo.
+      Causa real: bloque SLM viejo de NVK liberado con trabajo en vuelo -> liberacion aplazada
+      (minimo 5 s y hasta que sus command buffers terminen) y espera a la GPU con pipelines nuevos.
+0.29  Carga infinita: un candado soltado desde otro hilo (bionic lo permite, libnx no) -> mutex propio.
+0.30  Guardados del juego en memoria; a la SD cada 2 s solo si cambian.
+0.31-0.34  Memoria visible y su sincronizacion, dependencias entre subpases.
+0.35-0.38  Capturas a la SD, cuadros vacios repuestos con el ultimo bueno.
+0.39  Exposicion/blanco del tonemap cuando llegan en 0.
+0.40  Gamma: el juego dibuja en imagenes SRGB propias (NVK no acepta SRGB en la pantalla) que se
+      copian a la pantalla; exposicion propia desde el histograma; barrera copia->CPU.
+0.41  Solo se tocan los push constants del tonemap (por el nombre "TTonemapPushConstants" en el shader),
+      no los del menu (en la 0.40 rompia el menu).
+0.42  EL MENU APARECE Y FUNCIONA: el Java falso devolvia 0 donde el Java real devuelve otro valor
+      (HW_GetTellAFriendSentType=3, GMS_getLastInviteVariant=-1, ANDROID_GetLargestScreen=0,
+      getRotationIndex=1, GMS_getLastInviter=NULL) y avisos GAME_SetStableInsets/RoundedCorner/Rotation.
+      El juego creia que a cada cuadro se enviaba/aceptaba una invitacion.
+0.43  CIERRE AL ENTRAR A CAMPANA: el codigo del mod (segmento +0x5380000, AdarshMPro) pone 99999999
+      en el dinero (+0x7ef8 del perfil) y TAMBIEN en +0x7ea8, que es un puntero del juego (tabla de bytes).
+      Se cambia esa instruccion (+0x538083c, str x8,[x9,#0x7ea8]) por nop. Campana ya entra.
+0.44  Botones fisicos como toques asignables (mantener -, tocar, apretar boton) y log del dinero.
+0.45  Posiciones de fabrica de los controles; + = pausa/mapa (salir con HOME).
+0.46  Intento de monedas con GMS_boughtIAP (no sirvio: el juego nunca lo pregunta).
+0.47  Posiciones medidas en capturas de la propia Switch (las del celular quedaban corridas).
+0.48  MONEDAS ILIMITADAS Y SIN ANUNCIOS (confirmado por el usuario): el mod anulo la revision de compras
+      (+0x117ec8 = mov w0,0; ret), asi que se ponen directo las banderas del perfil:
+      +0x79d3 = coin_unlimited, +0x79d4 = noads (casos 16 y 17 de la rutina de compras +0x1183a4).
+0.49  Transparencia de los controles con + y - (envoltura de DisplayControls + alfa global del HUD).
+0.50  L = icono del arma (ruleta de armas); cruceta abajo = policia.
+0.51  + y - juntos cambia la opacidad al momento (100 -> 60 -> 30 -> 0); ZR + stick derecho apunta.
+0.52  Transparencia tambien por vertice (+0x24ce30) mientras DisplayControls dibuja.
+0.53  ZR apunta libre (arrastre relativo, sin limite, 360) mientras dispara; deteccion a pie / vehiculo
+      por lo que dibuja DisplayControls; ZL siempre frena.
+0.54  Transparencia por zona en la funcion de sprites del HUD (+0x24d374): baja el alfa de los sprites
+      en los cuadros de los controles (izquierda x 40..460, derecha x 820..1200, y 330..700) solo en juego
+      (cuando el dinero en pantalla ya no es -1). Anota que sprites caen ahi cada 10 s.
+0.55  Carga: numero de textura invalido al armar descriptores (assert AGAPI.c:7130/7158) -> usa la textura 0
+      en vez de detener el juego (csel en +0x169fd4 y +0x16a04c).
+
+Resultados confirmados por el usuario:
+- Menu identico a Android (0.42). Campana entra (0.43). Monedas ilimitadas (0.48).
+- Rendimiento: subio de ~5 fps a 25-30 fps en juego.
+- Dinero $99.999M como en Android (el mod lo pone; el log lo confirma).
+- Ajuste de transparencia con + y - juntos funciona (100 -> 60 -> 30, visto en el log de la 0.54).
+- 0.54: una vez se quedo en la pantalla de carga por el assert AGAPI.c:7130 (textura invalida) -> arreglado en la 0.55.
+Pendiente de confirmar: 0.55 (la carga ya no se detiene), opacidad visual de la 0.54 y apuntar 360 de la 0.53.
+
+
+5. CONTROLES ACTUALES (0.54)
+----------------------------
+Stick izquierdo   moverse (a pie/tanque/avion) / girar (carro). Primer cuadro en el centro del joystick.
+Stick derecho     camara (arrastre desde 800,300; se suelta y reinicia al alejarse 250 px).
+ZR                a pie: dispara mientras se mantiene; el stick derecho arrastra el dedo para apuntar
+                  (relativo, 16 px por cuadro a tope, sin limite). En vehiculo: acelerar.
+ZL                frenar / reversa (a pie no toca nada).
+A o R             saltar (a pie) / disparar (carro, avion).
+X                 bajar del vehiculo.
+L                 icono del arma (ruleta de armas).
+Cruceta           <- personaje, abajo policia, arriba vehiculo, -> camara (iconos de arriba).
++                 al soltarlo: minimapa = pausa y mapa.
+B                 "Atras" de Android (si no esta asignado a un punto).
++ y - juntos      cambia la opacidad de los controles de abajo: 100 -> 60 -> 30 -> 0 -> 100.
+- mantenido       modo asignar: tocar la pantalla y apretar un boton (se guarda en botones.txt).
+HOME              salir.
+
+Posiciones de fabrica (1280x720, medidas en capturas de la Switch, editor de controles del juego):
+  A pie/tanque: joystick (245,512), saltar (927,512), disparar (1087,512; cuadro 1005-1169 x 431-593).
+  Carro/avion:  girar <- (190,512) -> (305,512), disparar (952,512; cuadro 841-1020),
+                acelerar (1075,450) / frenar (1075,570) en cuadro 1023-1169 x 350-660.
+  Iconos arriba y=48: personaje 838, policia 914, escudo 991, vehiculo 1068, arma 1145, camara 1221.
+  En vehiculo, 2a fila y=122: bajar 1014. Minimapa (145,122).
+  Puntos compartidos: (940,512) = saltar a pie / disparar en carro; (1087,470) = disparar a pie /
+  acelerar; (1087,610) = frenar.
+  Subir al vehiculo (volante/asiento) NO tiene boton: el icono cambia de lugar segun el carro.
+
+
+6. DATOS DEL JUEGO QUE YA SE SABEN (direcciones relativas al .so)
+-----------------------------------------------------------------
+Perfil (partida):           +0x4271f00 (puntero en el GOT +0x5ca8d0)
+  +0x7ef8                   dinero (int64). +0x7ea8/+0x7eb0 = puntero/tamano de una tabla de bytes.
+  +0x79d3 / +0x79d4         compra coin_unlimited / noads.
+Dinero que dibuja el HUD:   +0x5dbf78 (int64; -1 en el menu).
+Codigo del mod:             segmento en +0x5380000 (AdarshMPro). Hook por frame en +0x2135c8 -> +0x5380700.
+                            Anulo la revision de compras: +0x117ec8 (mov w0,0; ret).
+Compras (IAP):              tabla de 18 nombres en +0x5d3860 (indice 16 = coin_unlimited, 17 = noads);
+                            rutina que da cada compra: +0x1183a4.
+HUD:
+  DisplayControls           +0x20bf7c (un solo llamado, en +0x2131fc; dentro de +0x213140 con condiciones).
+  Sprites del HUD           +0x24d374 (w0 = sprite 0..0x312, w1 = color ARGB, s0/s1 = x/y). 139 llamadas.
+  Vertices del HUD          +0x24ce30 (w0 = color, s0/s1 = x/y, s2/s3 = UV). Todo el HUD pasa por aqui.
+  Tabla de sprites          +0x2f97f44 (28 bytes c/u; +0x14 ancho, +0x18 alto; alto <= 0 = no se dibuja).
+  Alfa global del HUD       +0x5db900 (SetAlpha +0x2473fc / GetAlpha +0x247408).
+Entrada:                    el juego lee los toques de GameActivity (+0x1122d4 en adelante); de teclas solo
+                            atiende la 4 (Atras) al soltar. No tiene soporte de mando.
+Tonemap:                    shaders con el bloque "TTonemapPushConstants" (112 bytes);
+                            histograma de exposicion R32F 31x2.
+Cierre conocido:            +0x38a6e4 (leer la tabla +0x7ea8) -> arreglado en la 0.43.
+
+
+7. HERRAMIENTAS USADAS EN LA SESION (no estan en el repo)
+---------------------------------------------------------
+- objdump del .so en /tmp/dis.txt; /tmp/xref.py <direcciones> (busca adrp+add/ldr que apuntan ahi).
+- Segmento del mod desensamblado con capstone en /tmp/seg4.txt.
+- Java decompilado con androguard: /tmp/dexdec.py <dex> metodo1,metodo2 (PaybackActivity en classes2.dex).
+- Datos del APK en la PC del usuario: C:\Games\payback3\datosapk (classes.dex, classes2.dex, lib, assets).
+
+
+8. LO QUE FALTA / IDEAS
+-----------------------
+- Si vuelve a trabarse la carga con "AGAPI.c:7159" (segunda revision, imagenes de almacenamiento), aplicar lo mismo
+  al tbz de +0x16a05c.
+- Confirmar la opacidad de la 0.54. Si no sirve: quitar los sprites por numero (el log de la 0.54 dice
+  que numeros caen en las zonas) poniendo su alto en 0 en la tabla +0x2f97f44, o bajarles el alfa por numero.
+- Confirmar apuntar 360 con ZR (0.53). Si el juego limita el arrastre desde el boton de disparar:
+  usar un segundo dedo para la camara mientras se mantiene ZR.
+- Boton para subir al vehiculo: leer donde se dibuja el icono del volante (cambia de lugar) y tocar ahi.
+- Que cada boton toque donde se DIBUJA su control (por numero de sprite), aunque el usuario los mueva.
+- Menu propio en pantalla (como ocarina-nx) para ajustes (opacidad, etc.).
+- Rendimiento: en zonas pesadas la espera de la GPU sube a 25-45 ms por cuadro; revisar.

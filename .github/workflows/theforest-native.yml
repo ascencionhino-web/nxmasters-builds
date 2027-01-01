@@ -1,0 +1,34 @@
+name: theforest-native
+on:
+  push:
+    branches: [theforest-native]
+    paths: ['theforest-native/**', '.github/workflows/theforest-native.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilar NRO nativo (loader + NVK)
+        run: |
+          (command -v zstd >/dev/null || (apt-get update -qq && apt-get install -y -qq zstd))
+          (dkp-pacman -Q switch-libexpat switch-zlib >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed switch-libexpat switch-zlib) || true
+          sh theforest-native/tools/fetch_nvk.sh
+          sh theforest-native/forwarder/build.sh
+          make -C theforest-native -j2
+          ls -l theforest-native/theforest-native.nro
+      - name: Publicar NRO en la rama 'nro-native' (descarga por git)
+        run: |
+          set -e
+          cp theforest-native/theforest-native.nro /tmp/TheForest-NX-native.nro
+          cd /tmp && rm -rf r && mkdir r && cd r && git init -q
+          git config user.name "ci"; git config user.email "ci@local"
+          cp /tmp/TheForest-NX-native.nro TheForest-NX-native.nro
+          printf 'The Forest NATIVO (loader de Android .so + NVK). Build %s.\n' "${{ github.run_number }}" > README.txt
+          git add -f TheForest-NX-native.nro README.txt
+          git commit -q -m "NRO nativo build ${{ github.run_number }} [skip ci]"
+          git branch -M nro-native
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" nro-native
