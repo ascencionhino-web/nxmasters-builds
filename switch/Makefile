@@ -25,12 +25,14 @@ INCLUDES    := include
 
 # mesa-sdk (NVK/Vulkan). Sobreescribe con NVK_SDK=<.../portlibs/switch> en el entorno.
 NVK_SDK     ?= $(DEVKITPRO)/portlibs/switch
+# Headers de Vulkan (Khronos). El mesa-sdk trae solo libvulkan.a, sin headers.
+VK_HEADERS  ?= $(NVK_SDK)
 
 #---------------------------------------------------------------------------------
 ARCH    := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE -ftls-model=local-exec
 
 CFLAGS  := -g -Wall -O2 -ffunction-sections -fdata-sections $(ARCH) $(DEFINES) \
-           -D__SWITCH__ -I$(NVK_SDK)/include
+           -D__SWITCH__ -I$(VK_HEADERS)/include -I$(NVK_SDK)/include
 CFLAGS  += $(INCLUDE)
 CXXFLAGS := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS := -g $(ARCH)

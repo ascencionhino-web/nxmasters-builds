@@ -23,10 +23,19 @@ jobs:
       - name: Herramientas + portlibs (zlib/zstd/expat)
         run: |
           (command -v zstd && command -v curl) || (apt-get update && apt-get install -y --no-install-recommends zstd curl ca-certificates)
-          dkp-pacman -Sy --noconfirm || true
-          dkp-pacman -S --needed --noconfirm switch-zlib switch-zstd switch-libexpat || \
-            pacman -S --needed --noconfirm switch-zlib switch-zstd switch-libexpat || true
-          ls /opt/devkitpro/portlibs/switch/lib/libz.a
+          L=/opt/devkitpro/portlibs/switch/lib
+          for i in 1 2 3; do dkp-pacman -Sy --noconfirm && break || sleep 5; done || true
+          for p in switch-zlib switch-zstd switch-libexpat; do
+            dkp-pacman -S --needed --noconfirm $p || pacman -S --needed --noconfirm $p || echo "WARN: no se instalo $p"
+          done
+          echo "portlibs presentes:"; ls -la $L/libz.a $L/libzstd.a $L/libexpat.a 2>&1 || true
+
+      - name: Headers de Vulkan (Khronos; el mesa-sdk no los trae)
+        run: |
+          set -e
+          curl -fsSL -o vkh.tar.gz https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.3.296.tar.gz
+          mkdir -p vkh && tar -xzf vkh.tar.gz -C vkh --strip-components=1
+          ls vkh/include/vulkan/vulkan.h
 
       - name: Driver Vulkan (mesa-sdk de fh2-nvk)
         run: |
@@ -42,7 +51,7 @@ jobs:
         run: |
           set -e
           export DEVKITPRO=/opt/devkitpro
-          cd switch && make -j2 NVK_SDK="$GITHUB_WORKSPACE/out/mesa-sdk/opt/devkitpro/portlibs/switch"
+          cd switch && make -j2 NVK_SDK="$GITHUB_WORKSPACE/out/mesa-sdk/opt/devkitpro/portlibs/switch" VK_HEADERS="$GITHUB_WORKSPACE/vkh"
           ls -la theforest-nx.nro
 
       - name: Subir NRO como artifact
