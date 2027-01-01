@@ -24,7 +24,10 @@ static void LOG(const char *fmt, ...) {
     consoleUpdate(NULL);
 }
 
+extern void tfnx_mostrar_creditos(int segundos);
+
 int main(int argc, char **argv) {
+    tfnx_mostrar_creditos(6);   /* pantalla de creditos antes de la consola/Vulkan */
     consoleInit(NULL);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad; padInitializeDefault(&pad);
