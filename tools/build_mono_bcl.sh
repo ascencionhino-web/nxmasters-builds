@@ -29,7 +29,7 @@ DLLS="mscorlib.dll System.dll System.Xml.dll Mono.Security.dll System.Configurat
 for dir in $ASSEMBLIES; do
   make -C "$SRC/mcs/class/$dir" PROFILE=net_4_x RUNTIME=mono \
     MCS=mcs BOOTSTRAP_MCS=mcs INTERNAL_GMCS=mcs \
-    RESGEN=true CIL_STRINGREPLACER=true NO_SIGN_ASSEMBLY=yes
+    RESGEN=true CIL_STRINGREPLACER=true STRING_REPLACER=true NO_SIGN_ASSEMBLY=yes
 done
 
 for dll in $DLLS; do
