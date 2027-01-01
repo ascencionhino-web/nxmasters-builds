@@ -7,6 +7,19 @@
 
 #define UP(x, a) (((x) + (a) - 1) & ~((uint64_t)(a) - 1))
 
+/* TLS del .so (lo llena so_begin; lo lee compat_tls_setup al armar cada hilo). */
+uint64_t g_tls_vaddr = 0;
+size_t g_tls_filesz = 0, g_tls_memsz = 0, g_tls_boff = 0;
+
+/* Desplazamiento de un simbolo TLS dentro del template (.tdata/.tbss). Para reloc locales (si==0) va en el addend. */
+static int tls_symoff(SoImage *so, uint32_t si, uint64_t *out, char *err, size_t errn) {
+    if (si == 0) { *out = 0; return 0; }
+    if (si >= so->nsyms) return fail(err, errn, "simbolo TLS %u fuera de la tabla", si);
+    const E64_Sym *s = (const E64_Sym *)(so->rw + so->symtab) + si;
+    *out = s->st_value;   /* para STT_TLS, st_value = offset dentro del bloque TLS */
+    return 0;
+}
+
 static int fail(char *err, size_t n, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -80,6 +93,20 @@ static int do_rela(SoImage *so, uint64_t tab, uint64_t sz, int is_plt, char *err
             *where = s; so->n_jump++; break;
         case E64_R_AARCH64_RELATIVE:
             *where = so->base + (uint64_t)r->r_addend; so->n_rel++; break;
+        case E64_R_AARCH64_TLS_TPREL64: {   /* offset desde TPIDR_EL0 */
+            uint64_t o; if (tls_symoff(so, si, &o, err, errn)) return -1;
+            *where = so->tls_boff + o + (uint64_t)r->r_addend; so->n_tls++; break; }
+        case E64_R_AARCH64_TLS_DTPMOD64:    /* un solo modulo */
+            *where = 1; so->n_tls++; break;
+        case E64_R_AARCH64_TLS_DTPREL64: {  /* offset dentro del bloque del modulo */
+            uint64_t o; if (tls_symoff(so, si, &o, err, errn)) return -1;
+            *where = o + (uint64_t)r->r_addend; so->n_tls++; break; }
+        case E64_R_AARCH64_TLSDESC: {       /* descriptor de 16 bytes: [resolver][offset desde TP] */
+            if (!fits(so, r->r_offset, 16)) return fail(err, errn, "TLSDESC %zu fuera de la imagen", i);
+            uint64_t o; if (tls_symoff(so, si, &o, err, errn)) return -1;
+            where[0] = (uint64_t)(uintptr_t)tlsdesc_resolver;
+            where[1] = so->tls_boff + o + (uint64_t)r->r_addend;
+            so->n_tls++; break; }
         default:
             return fail(err, errn, "tipo de relocacion %u no soportado (en %s, indice %zu)", type, is_plt ? ".rela.plt" : ".rela.dyn", i);
         }
@@ -126,9 +153,13 @@ int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void 
         return fail(err, errn, "tabla de program headers invalida");
     const E64_Phdr *ph = (const E64_Phdr *)(file + eh->e_phoff);
 
-    uint64_t hi = 0, dyn = 0, dynsz = 0;
+    uint64_t hi = 0, dyn = 0, dynsz = 0, tls_al = 1;
     for (int i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type == E64_PT_DYNAMIC) dyn = ph[i].p_vaddr, dynsz = ph[i].p_memsz;
+        if (ph[i].p_type == E64_PT_TLS) {
+            so->tls_vaddr = ph[i].p_vaddr; so->tls_filesz = ph[i].p_filesz; so->tls_memsz = ph[i].p_memsz;
+            tls_al = ph[i].p_align ? ph[i].p_align : 1;
+        }
         if (ph[i].p_type != E64_PT_LOAD) continue;
         if (ph[i].p_filesz > ph[i].p_memsz || ph[i].p_offset > len || ph[i].p_filesz > len - ph[i].p_offset)
             return fail(err, errn, "segmento %d fuera del archivo", i);
@@ -190,6 +221,15 @@ int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void 
     so->symval = calloc(so->nsyms, sizeof(uint64_t));
     so->symdone = calloc(so->nsyms, 1);
     if (!so->symval || !so->symdone) return fail(err, errn, "sin memoria para la tabla de simbolos");
+
+    /* Bloque TLS del modulo: se coloca en TPIDR_EL0 + tls_boff (despues de las ranuras bionic).
+       tls_boff multiplo del alineamiento del TLS y >= 256 para no pisar las ranuras. */
+    if (so->tls_memsz) {
+        if (tls_al < 16) tls_al = 16;
+        so->tls_boff = (size_t)UP(256, tls_al);
+        g_tls_vaddr = so->tls_vaddr; g_tls_filesz = so->tls_filesz;
+        g_tls_memsz = so->tls_memsz; g_tls_boff = so->tls_boff;
+    }
 
     if (do_relr(so, relr, relrsz, err, errn)) return -1;     /* primero las relativas: no dependen de simbolos */
     if (do_rela(so, rela, relasz, 0, err, errn)) return -1;

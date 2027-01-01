@@ -28,7 +28,15 @@ typedef struct {
     SegPerm segs[16];
     int nsegs;
     size_t n_rela, n_relr, n_abs64, n_glob, n_jump, n_rel, n_import_real, n_import_stub, n_local, n_weak0;
+    size_t n_tls;
+    uint64_t tls_vaddr;          /* offset del template TLS (.tdata) dentro de la imagen */
+    size_t tls_filesz, tls_memsz, tls_boff;   /* tamanos del TLS y offset del bloque desde TPIDR_EL0 */
 } SoImage;
+
+/* TLS del .so, para que compat_tls_setup arme el bloque por hilo (lo llena so_begin). */
+extern uint64_t g_tls_vaddr;
+extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
+extern void tlsdesc_resolver(void);   /* resolver estatico (tlsdesc.s) */
 
 /* Reserva, copia y relocaliza. Despues se pueden crear mas stubs (so_stub_new) y al final so_activate. 0 = bien. */
 int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void *trap, char *err, size_t errn);

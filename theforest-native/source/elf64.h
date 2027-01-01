@@ -61,5 +61,12 @@ typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } E64_Rela;
 #define E64_R_AARCH64_GLOB_DAT 1025
 #define E64_R_AARCH64_JUMP_SLOT 1026
 #define E64_R_AARCH64_RELATIVE 1027
+#define E64_R_AARCH64_TLS_DTPMOD64 1028
+#define E64_R_AARCH64_TLS_DTPREL64 1029
+#define E64_R_AARCH64_TLS_TPREL64 1030
+#define E64_R_AARCH64_TLSDESC 1031
+#ifndef E64_PT_TLS
+#define E64_PT_TLS 7
+#endif
 
 #define E64_STB_WEAK 2

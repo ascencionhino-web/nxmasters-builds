@@ -407,6 +407,25 @@ int compat_strerror_r(int e, char *buf, size_t n) { if (n) { strncpy(buf, strerr
    necesita su propio bloque de ranuras. */
 static uint64_t g_main_tls[16];
 void compat_tls_setup(void) {
+    extern uint64_t g_tls_vaddr; extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
+    /* Si el .so ya cargo y trae TLS propio (.tdata/.tbss), el bloque va en TPIDR_EL0 + tls_boff,
+       despues de las ranuras bionic. Cada hilo del juego recibe su propia copia. */
+    if (g_tls_memsz && g_game_base) {
+        size_t boff = g_tls_boff, msz = g_tls_memsz;
+        size_t total = 128 + boff + msz + 128;
+        uint8_t *raw = calloc(1, total);
+        if (!raw) return;
+        uintptr_t tp = ((uintptr_t)raw + 128 + 127) & ~(uintptr_t)127;   /* tp alineado a 128 */
+        uint64_t *t = (uint64_t *)tp;
+        t[1] = (uint64_t)compat_gettid();   /* ranura 1: id del hilo */
+        t[5] = compat_stack_guard;          /* ranura 5: stack guard */
+        if (g_tls_filesz)
+            memcpy((void *)(tp + boff), (void *)(uintptr_t)(g_game_base + g_tls_vaddr), g_tls_filesz);
+        /* el resto del bloque (.tbss) ya quedo en 0 por calloc */
+        __asm__ volatile("msr tpidr_el0, %0" :: "r"(tp));
+        return;
+    }
+    /* todavia sin TLS del modulo (antes de cargar el .so): solo las ranuras bionic */
     uint64_t *t = g_main_tls;
     static int main_done;
     if (main_done) { t = calloc(16, sizeof(uint64_t)); if (!t) return; } else main_done = 1;

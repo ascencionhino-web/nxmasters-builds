@@ -18,7 +18,7 @@ extern int __system_argc;
 static void linea(const char *l) { plog("forwarder: %s", l); }
 
 static int apagado(void) {
-    FILE *f = fopen("sdmc:/switch/payback3/opciones.ini", "rb");
+    FILE *f = fopen("sdmc:/switch/theforest-native/opciones.ini", "rb");
     int off = 0;
     if (!f) return 0;
     char l[128];
@@ -37,7 +37,7 @@ void fwd_revisar(void) {
     svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
     plog("nucleos del proceso: 0x%llx (0xf = los 4)", (unsigned long long)mask);
     if (apagado()) { plog("forwarder: opciones.ini forwarder=0, no se revisa"); return; }
-    char nro[512] = "sdmc:/switch/payback3/payback3.nro";
+    char nro[512] = "sdmc:/switch/TheForest-NX-native.nro";
     if (__system_argc > 0 && __system_argv && __system_argv[0]) {
         const char *a = __system_argv[0];
         size_t n = strlen(a);
@@ -57,8 +57,8 @@ void fwd_revisar(void) {
     struct wine_nx_forwarder r;
     memset(&r, 0, sizeof r);
     r.nro_path = nro;
-    r.name = "Payback 3";
-    r.author = "Hecho por Ascencion H.O";
+    r.name = "The Forest NX";
+    r.author = "Ascencion H.O y su equipo";
     r.icon = payback_forwarder_icon;
     r.icon_size = payback_forwarder_icon_size;
     wine_nx_forwarder_report = linea;
@@ -66,13 +66,13 @@ void fwd_revisar(void) {
     unsigned rc = wine_nx_forwarder_install(&r, &paso);
     plog("forwarder instalado: rc=0x%x %s", rc, rc && paso ? paso : "");
     if (rc == 0)
-        aviso("Payback 3 se instalo en el menu HOME.",
-              "Payback 3 ya tiene su icono en el menu HOME.\n\n"
+        aviso("The Forest NX se instalo en el menu HOME.",
+              "The Forest NX ya tiene su icono en el menu HOME.\n\n"
               "Cierra y abrelo desde ese icono: asi usa los 4 nucleos del CPU y toda la memoria.\n\n"
               "(opciones.ini: forwarder=0 para no instalarlo)");
     else {
         char l[256];
         snprintf(l, sizeof l, "No se pudo instalar el icono en el menu HOME (rc=0x%x, paso: %s).\nSigue normal.", rc, paso ? paso : "?");
-        aviso("Payback 3: no se instalo el forwarder.", l);
+        aviso("The Forest NX: no se instalo el forwarder.", l);
     }
 }

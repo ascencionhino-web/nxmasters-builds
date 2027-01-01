@@ -264,6 +264,7 @@ int main(void) {
     plog("The Forest NX (nativo) 0.1 - Etapa A: cargar libmain.so");
     fwd_revisar();
     int ok = load_so() == 0;
+    if (ok) compat_tls_setup();   /* rehacer el TLS del hilo principal ya con el bloque del modulo */
     plog(ok ? "\nA = arrancar el juego | + = salir" : "\nNo se pudo cargar. + = salir");
     while (appletMainLoop()) {
         padUpdate(&pad);
