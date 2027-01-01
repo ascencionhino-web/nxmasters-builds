@@ -26,11 +26,22 @@ fi
 ASSEMBLIES="corlib System System.XML Mono.Security System.Configuration System.Core System.Security System.Transactions Mono.Data.Tds System.EnterpriseServices System.Numerics System.Xml.Linq Mono.Posix"
 DLLS="mscorlib.dll System.dll System.Xml.dll Mono.Security.dll System.Configuration.dll System.Core.dll System.Security.dll System.Transactions.dll Mono.Data.Tds.dll System.EnterpriseServices.dll System.Numerics.dll System.Xml.Linq.dll Mono.Posix.dll"
 
-for dir in $ASSEMBLIES; do
-  make -C "$SRC/mcs/class/$dir" PROFILE=net_4_x RUNTIME=mono \
-    MCS=mcs BOOTSTRAP_MCS=mcs INTERNAL_GMCS=mcs \
-    RESGEN=true CIL_STRINGREPLACER=true STRING_REPLACER=true NO_SIGN_ASSEMBLY=yes
+# Algunos ensamblados se referencian entre si (p.ej. System.Core necesita
+# Mono.Posix). En vez de fijar el orden exacto, compilamos en varias pasadas:
+# cada pasada construye lo que pueda; las dependencias se resuelven en la
+# siguiente. Robusto ante cualquier orden de dependencias.
+MK="PROFILE=net_4_x RUNTIME=mono MCS=mcs BOOTSTRAP_MCS=mcs INTERNAL_GMCS=mcs RESGEN=true CIL_STRINGREPLACER=true STRING_REPLACER=true NO_SIGN_ASSEMBLY=yes"
+remaining="$ASSEMBLIES"
+for pass in 1 2 3 4 5 6; do
+  failed=""
+  for dir in $remaining; do
+    if make -C "$SRC/mcs/class/$dir" $MK; then :; else failed="$failed $dir"; fi
+  done
+  remaining="$failed"
+  [ -z "$remaining" ] && break
+  echo "== BCL pasada $pass, reintentar:$remaining"
 done
+if [ -n "$remaining" ]; then echo "ERROR: estos ensamblados de la BCL no compilaron:$remaining" >&2; exit 1; fi
 
 for dll in $DLLS; do
   cp "$SRC/mcs/class/lib/net_4_x/$dll" "$DST/$dll"
