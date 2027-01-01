@@ -111,6 +111,7 @@ echo "== 6/7 compile native Android libraries (arm64-v8a)"
 W64_LAZY_JIT=$LAZY sh tools/build_android_so.sh
 
 echo "== 7/7 build & sign APK"
+mkdir -p "$ROOT/work"   # modo Lazy no crea work/ (solo el AOT), y keytool lo necesita
 if [ -z "$TF_KEYSTORE" ] && [ -z "$HP_KEYSTORE" ]; then
   KS="$ROOT/work/release.keystore"
   if [ ! -f "$KS" ]; then
@@ -122,7 +123,7 @@ if [ -z "$TF_KEYSTORE" ] && [ -z "$HP_KEYSTORE" ]; then
 fi
 export TF_LAZY_JIT=$LAZY
 echo "sdk.dir=$SDK" > android/local.properties
-(cd android && sh ./gradlew -q --no-daemon assembleRelease)
+(cd android && sh ./gradlew --no-daemon --stacktrace assembleRelease)
 VER=$(grep -o 'versionName = "[^"]*"' android/app/build.gradle.kts | cut -d'"' -f2)
 mkdir -p out
 if [ "$LAZY" = "1" ]; then
