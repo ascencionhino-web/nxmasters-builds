@@ -1485,10 +1485,12 @@ static void my_vkCmdPushConstants(void *c, uint64_t layout, uint32_t stages, uin
     }
     f(c, layout, stages, off, size, vals);
 }
+PFN vk_bridge_gipa(void *inst, const char *name);   /* vkGetInstanceProcAddr del puente (DXVK arranca por aqui) */
 static void *override_of(const char *n) {
     if (!strcmp(n, "vkCreateInstance")) return (void *)my_vkCreateInstance;
     if (!strcmp(n, "vkCreateAndroidSurfaceKHR")) return (void *)my_vkCreateAndroidSurfaceKHR;
     if (!strcmp(n, "vkCreateDevice")) return (void *)my_vkCreateDevice;
+    if (!strcmp(n, "vkGetInstanceProcAddr")) return (void *)vk_bridge_gipa;
     if (!strcmp(n, "vkGetDeviceProcAddr")) return (void *)my_vkGetDeviceProcAddr;
     if (!strcmp(n, "vkGetPhysicalDeviceSurfaceFormatsKHR")) return (void *)my_vkGetPhysicalDeviceSurfaceFormatsKHR;
     if (!strcmp(n, "vkCreateSwapchainKHR")) return (void *)my_vkCreateSwapchainKHR;
@@ -1542,6 +1544,18 @@ static PFN my_vkGetDeviceProcAddr(void *dev, const char *name) {
     PFN (*f)(void *, const char *) = (void *)real(g_instance, "vkGetDeviceProcAddr");
     PFN r = f ? f(dev, name) : NULL;
     static int n; if (n++ < 40) plog("vk: vkGetDeviceProcAddr(%s) -> %s", name, r ? "si" : "NO");
+    return r;
+}
+
+/* vkGetInstanceProcAddr del puente: aplica las overrides (my_*) para que DXVK, que resuelve Vulkan
+   dinamicamente, tambien pase por la traduccion de superficie (android_surface -> vi_surface). */
+PFN vk_bridge_gipa(void *inst, const char *name) {
+    if (!name) return NULL;
+    if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN)vk_bridge_gipa;
+    void *o = override_of(name);
+    if (o) return (PFN)o;
+    PFN r = real(inst, name);
+    static int n; if (n++ < 100) plog("vk: gipa(%s) -> %s", name, r ? "si" : "NO");
     return r;
 }
 
