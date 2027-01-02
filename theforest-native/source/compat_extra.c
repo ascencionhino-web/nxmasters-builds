@@ -77,9 +77,10 @@ ssize_t compat_pwrite(int fd, const void *buf, size_t n, long off) {
 void *compat_newlocale(int mask, const char *name, void *base) { (void)mask; (void)name; (void)base; return (void *)1; }
 void *compat_uselocale(void *loc) { (void)loc; return (void *)1; }
 int   compat___ctype_get_mb_cur_max(void) { return 1; }
+int compat_open(const char *p, int fl, ...);   /* aplica fixpath (compat.c) */
 int   compat_openat(int dirfd, const char *path, int flags, int mode) {
-    (void)dirfd;   /* AT_FDCWD o ruta absoluta: abrimos directo */
-    return open(path, flags, mode ? mode : 0666);
+    (void)dirfd;   /* AT_FDCWD o ruta absoluta: compat_open traduce la ruta */
+    return compat_open(path, flags, mode ? mode : 0666);
 }
 static void *g_dxvk_gipa;
 void compat_dxvkAndroidSetInstanceProcAddr(void *pfn) { g_dxvk_gipa = pfn; }   /* el puente ya enruta Vulkan; solo lo guardamos */
