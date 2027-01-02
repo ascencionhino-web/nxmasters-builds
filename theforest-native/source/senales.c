@@ -61,9 +61,10 @@ void sig_enter(int sig, void *info, BUcontext *u) {
     void (*h)(int, void *, void *) = (void (*)(int, void *, void *))g_act[sig].handler;
     if ((uintptr_t)h > 1) h(sig, info, u);
 }
+volatile unsigned g_jit_stores;
 int fault_fix(FaultRegs *r) {
     uint32_t ec = r->esr >> 26;
-    if (ec == 0x24 && (r->esr & 0x40) && JIT_IN(r->far) && jit_emulate_store(r)) return 1;
+    if (ec == 0x24 && (r->esr & 0x40) && JIT_IN(r->far) && jit_emulate_store(r)) { g_jit_stores++; return 1; }
     if (r->far == SIGRET_FAR && r->pc == (uint64_t)(uintptr_t)sig_tramp_trap) {
         const BUcontext *u = (const BUcontext *)(uintptr_t)r->x[0];
         memcpy(r->x, u->regs, sizeof u->regs);

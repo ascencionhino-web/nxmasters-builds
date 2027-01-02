@@ -12,6 +12,25 @@
 FILE *g_log;
 static int g_log_fd = -1;
 static Mutex g_log_mtx;
+/* Cada escritura en la SD cuesta decenas de ms: las lineas se juntan en memoria y el hilo principal las guarda cada medio
+   segundo (plog_flush). plog_crash guarda primero lo pendiente. */
+#define LOGB (256 * 1024)
+static char g_b[LOGB]; static size_t g_bn; static int g_async; static unsigned g_lost;
+static void volcar(void) {   /* con g_log_mtx */
+    if (g_log_fd >= 0 && g_bn) { write(g_log_fd, g_b, g_bn); fsync(g_log_fd); }
+    g_bn = 0;
+}
+static Mutex g_wr_mtx; static char g_b2[LOGB];
+void plog_flush(void) {
+    mutexLock(&g_wr_mtx);
+    mutexLock(&g_log_mtx);
+    g_async = 1; size_t n = g_bn; memcpy(g_b2, g_b, n); g_bn = 0;
+    unsigned l = g_lost; g_lost = 0;
+    mutexUnlock(&g_log_mtx);
+    if (n && g_log_fd >= 0) { write(g_log_fd, g_b2, n); fsync(g_log_fd); }
+    mutexUnlock(&g_wr_mtx);
+    if (l) plog("(se perdieron %u lineas del log)", l);
+}
 #define QN 64
 static char g_q[QN][160];
 static unsigned g_qw, g_qr;
@@ -35,14 +54,22 @@ void plog(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    static u64 t0; u64 now = armTicksToNs(armGetSystemTick());
     mutexLock(&g_log_mtx);
+    if (!t0) t0 = now;
     if (g_log) {
-        fputs(buf, g_log); fputc('\n', g_log); fflush(g_log);
-        /* fsync (que la SD guarde tambien el tamano del archivo) como mucho cada 300 ms: sin esto, si el proceso muere,
-           se pierde el final del log */
-        static u64 last;
-        u64 now = armTicksToNs(armGetSystemTick());
-        if (now - last > 300000000ull) { fsync(g_log_fd); last = now; }
+        int lleno = 0;
+        for (const char *p = buf; *p || p == buf; ) {      /* sin la linea vacia que dejan los mensajes del mod */
+            size_t n = strcspn(p, "\n");
+            if (n || p == buf) {
+                if (g_bn + n + 16 > LOGB) { lleno = 1; break; }
+                g_bn += (size_t)snprintf(g_b + g_bn, 16, "[%6.1f] ", (double)(now - t0) / 1e9);
+                memcpy(g_b + g_bn, p, n); g_bn += n; g_b[g_bn++] = '\n';
+            }
+            p += n; if (*p) p++; else break;
+        }
+        if (lleno) g_lost++;
+        if (!g_async) volcar();
     }
     put_screen(buf);
     mutexUnlock(&g_log_mtx);
@@ -67,6 +94,10 @@ void plog_crash(const char *fmt, ...) {
     buf[n++] = '\n';
     int locked = 0;
     for (int i = 0; i < 30 && !(locked = mutexTryLock(&g_log_mtx)); i++) svcSleepThread(10000000);
+    int w = 0;
+    for (int i = 0; i < 30 && !(w = mutexTryLock(&g_wr_mtx)); i++) svcSleepThread(10000000);   /* que no se encime con plog_flush */
+    if (locked) volcar();
+    if (w) mutexUnlock(&g_wr_mtx);
     if (g_log_fd >= 0) { write(g_log_fd, buf, n); fsync(g_log_fd); }
     if (locked) mutexUnlock(&g_log_mtx);
 }

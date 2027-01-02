@@ -12,8 +12,11 @@ El log queda en `log.txt`.
 
 | Fecha | Commit | Que salio en la prueba | Causa | Arreglo |
 |---|---|---|---|---|
-| 2027-01-01 | (este) | **Direct3D 11 creado sobre NVK**: `Initialize engine version 5.6.5p4`, DXVK 1.9.2, dispositivo nivel 11_1, primeras imagenes. Salto a 0 dentro de `vkAllocateMemory` | DXVK crea una 2a VkInstance y la cierra; el puente usaba siempre la ultima (`g_instance` cerrada) | Lista de instancias vivas, funciones de NVK guardadas (`real_c`) |
-| 2027-01-01 | (este) | (ajuste) | Los arreglos de Payback en el puente no hacen falta con DXVK y gastan RAM/CPU | `override_dx`: solo lo de NVK (superficie, SLM, candado de la GPU, cache de pipelines propia) |
+| 2027-01-01 | (este) | 947dd91 paso lo de Vulkan (80 pipelines, sin errores de la GPU) pero **pantalla negra 6 min**: un nucleo al 100 %, los demas en 0. En Switchroot esa parte dura 31 s | Hilos clavados a un nucleo con prioridad 0x2C: el kernel no reparte el tiempo entre ellos y uno ocupado deja sin correr a los otros (causa probable; el medidor lo confirma) | Prioridad 0x3B (turno de 10 ms) y permiso para los 4 nucleos |
+| 2027-01-01 | (este) | (mismo log) | `pread` sin candado: dos hilos en el mismo archivo podian leer datos de otro lugar; cada lectura chica iba a la SD | `lector.c`: candado por archivo y buffer de 64 KB (probado: 6 hilos, 240 mil lecturas bien) |
+| 2027-01-01 | (este) | (ajuste) | Cada linea del log costaba unos 70 ms en la SD; opciones distintas a las de Switchroot | Log en memoria, a la SD cada 0.5 s y con tiempo; `opciones.txt` con lo de Switchroot (540p, shaders sincronos, 4 hilos, 30 FPS) |
+| 2027-01-01 | 947dd91 | **Direct3D 11 creado sobre NVK**: `Initialize engine version 5.6.5p4`, DXVK 1.9.2, dispositivo nivel 11_1, primeras imagenes. Salto a 0 dentro de `vkAllocateMemory` | DXVK crea una 2a VkInstance y la cierra; el puente usaba siempre la ultima (`g_instance` cerrada) | Lista de instancias vivas, funciones de NVK guardadas (`real_c`) |
+| 2027-01-01 | 947dd91 | (ajuste) | Los arreglos de Payback en el puente no hacen falta con DXVK y gastan RAM/CPU | `override_dx`: solo lo de NVK (superficie, SLM, candado de la GPU, cache de pipelines propia) |
 | 2027-01-01 | (sin cambio de NRO) | Mono registra su hilo y carga librerias; `Runtime critical type System.RuntimeType not found` | Faltaba `user/mono_bcl/` en la SD: Mono uso el `mscorlib.dll` viejo del juego | Copiar `mono_bcl` de la carpeta `user` de Switchroot |
 | 2027-01-01 | 1d0abe2 | El GC de Mono tantea la memoria (`[segv 0]`) y sigue; `mono_threads_platform_register: failed to create handle` | `getrlimit` respondia 0 sin llenar el dato: Mono usaba basura | Rellenan su respuesta: getrlimit, uname, statfs, statvfs, getrusage, getresuid, clock_getres, gethostname, sched param, poll, select |
 | 2027-01-01 | 1d0abe2 | Sin probar aun: visto en el codigo | getpwuid/popen/getprotobyname devolvian -1 como puntero; `process_vm_readv` no leia; ftruncate fallaba | NULL / implementados |
@@ -38,6 +41,9 @@ El log queda en `log.txt`.
 - **Puente de Vulkan** (`vulkan_bridge.c`): con `TF_DXVK 1` se usa `override_dx`; lo demas es de Payback. Saca fotos a la SD en los
   cuadros 60 y 1200 (`captura_60.bmp`, `captura_1200.bmp`) y cada 10 s anota memoria, paradas del GC y cuadros por segundo.
   Cache de pipelines: `fs/cache/nvk_pipelines.bin` (ya no comparte la de Payback). Errores de Mesa: `mesa_log.txt` en la carpeta del juego.
+
+- **Medidor** (`compat_cpu_report`): cada 10 s anota los 3 hilos que mas CPU gastan, lecturas a la SD, escrituras emuladas y muestras de
+  donde van. `nro+X` se traduce con `simbolos.txt.zst` (rama `nro-native`), `mod+X` es libmain, `jit+X` codigo traducido.
 
 ## Referencia: el mismo juego en Android de Switchroot
 DXVK 1.9.2, mediana 29 FPS (tope de 30), hasta 1.7 GB de RAM y 76 hilos. Orden al arrancar:

@@ -27,8 +27,9 @@ jobs:
           cd /tmp && rm -rf r && mkdir r && cd r && git init -q
           git config user.name "ci"; git config user.email "ci@local"
           cp /tmp/TheForest-NX-native.nro TheForest-NX-native.nro
+          nm -n "$GITHUB_WORKSPACE/theforest-native/theforest-native.elf" 2>/dev/null | c++filt | zstd -q -12 > simbolos.txt.zst || (/opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm -n "$GITHUB_WORKSPACE/theforest-native/theforest-native.elf" | zstd -q -12 > simbolos.txt.zst)
           printf 'The Forest NATIVO (loader de Android .so + NVK). Build %s.\n' "${{ github.run_number }}" > README.txt
-          git add -f TheForest-NX-native.nro README.txt
+          git add -f TheForest-NX-native.nro README.txt simbolos.txt.zst
           git commit -q -m "NRO nativo build ${{ github.run_number }} [skip ci]"
           git branch -M nro-native
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" nro-native

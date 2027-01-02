@@ -45,7 +45,7 @@ static int pipe_readable(int fd) {
 }
 long compat_read(int fd, void *buf, size_t n) {
     int w; Pipe *p = pipe_of(fd, &w);
-    if (!p) return read(fd, buf, n);
+    if (!p) { extern long lector_read(int, void *, size_t); return lector_read(fd, buf, n); }
     mutexLock(&g_pipe_mtx);
     while (p->n == 0 && !p->closed_w) condvarWait(&g_pipe_cv, &g_pipe_mtx);
     size_t k = 0;
@@ -65,7 +65,7 @@ long compat_write(int fd, const void *buf, size_t n) {
 }
 int compat_close(int fd) {
     int w; Pipe *p = pipe_of(fd, &w);
-    if (!p) return close(fd);
+    if (!p) { extern int lector_close(int); return lector_close(fd); }
     mutexLock(&g_pipe_mtx);
     if (w) p->closed_w = 1;
     condvarWakeAll(&g_pipe_cv);

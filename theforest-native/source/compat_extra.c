@@ -58,20 +58,9 @@ int compat_clock_nanosleep(int clk, int flags, const struct tfx_ts *req, struct 
 
 time_t compat_timegm(struct tm *tm) { return mktime(tm); }   /* en la Switch newlib no hay zona horaria: mktime = UTC */
 
-ssize_t compat_pread(int fd, void *buf, size_t n, long off) {
-    long cur = lseek(fd, 0, SEEK_CUR);
-    if (lseek(fd, off, SEEK_SET) < 0) return -1;
-    ssize_t r = read(fd, buf, n);
-    lseek(fd, cur, SEEK_SET);
-    return r;
-}
-ssize_t compat_pwrite(int fd, const void *buf, size_t n, long off) {
-    long cur = lseek(fd, 0, SEEK_CUR);
-    if (lseek(fd, off, SEEK_SET) < 0) return -1;
-    ssize_t r = write(fd, buf, n);
-    lseek(fd, cur, SEEK_SET);
-    return r;
-}
+long lector_pread(int fd, void *b, size_t n, long off), lector_pwrite(int fd, const void *b, size_t n, long off);   /* lector.c */
+ssize_t compat_pread(int fd, void *buf, size_t n, long off) { return lector_pread(fd, buf, n, off); }
+ssize_t compat_pwrite(int fd, const void *buf, size_t n, long off) { return lector_pwrite(fd, buf, n, off); }
 
 /* ---- extras para DXVK (locale/archivos) ---- */
 void *compat_newlocale(int mask, const char *name, void *base) { (void)mask; (void)name; (void)base; return (void *)1; }

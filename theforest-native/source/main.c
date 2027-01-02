@@ -256,9 +256,37 @@ static void sdl_thread(void *a) {
 }
 static void run_sdl(void) {
     g_console_off_req = 1;   /* el bucle principal cerrara la consola */
-    if (R_FAILED(threadCreate(&g_sdl_thr, sdl_thread, NULL, NULL, 0x400000, 0x2B, -2))) { plog("no pude crear el hilo de SDL"); return; }
+    if (R_FAILED(threadCreate(&g_sdl_thr, sdl_thread, NULL, NULL, 0x400000, 0x3B, -2))) { plog("no pude crear el hilo de SDL"); return; }
+    { u64 m = 0; svcGetInfo(&m, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0); if (m & 0xf) svcSetThreadCoreMask(g_sdl_thr.handle, (m & 1) ? 0 : __builtin_ctzll(m), (u32)(m & 0xf)); }
+    { extern void compat_cpu_main(const Thread *); compat_cpu_main(&g_sdl_thr); }   /* libre en los 4 nucleos, con turno repartido */
     threadStart(&g_sdl_thr);
     plog("-- hilo de SDL_main arrancado (pila 4 MB)");
+}
+
+/* Opciones del mod (en Android las pone su app con variables de entorno). De fabrica, las mismas que en Switchroot.
+   opciones.txt se crea solo; una por linea, NOMBRE=valor. */
+int g_res_w = 960, g_res_h = 544;
+static void opciones(void) {
+    static const char *const def = "# Opciones de The Forest NX (una por linea, NOMBRE=valor)\n"
+        "# resolucion del juego: 960x544, 1280x720\nRESOLUCION=960x544\n"
+        "# shaders: off (espera a cada uno), async, gpl_async\nTF_DXVK_ASYNC=off\n"
+        "# hilos para compilar shaders, 1 a 6\nHP_DXVK_ASYNC_THREADS=4\n"
+        "# limite de cuadros por segundo (0 = sin limite)\nHP_FPS_CAP=30\n"
+        "# contador de FPS en pantalla (vacio = apagado)\nDXVK_HUD=fps\n";
+    FILE *f = fopen(DIR_ "/opciones.txt", "r");
+    if (!f) { f = fopen(DIR_ "/opciones.txt", "w"); if (f) { fputs(def, f); fclose(f); } f = fopen(DIR_ "/opciones.txt", "r"); }
+    if (!f) return;
+    char l[256];
+    while (fgets(l, sizeof l, f)) {
+        l[strcspn(l, "\r\n")] = 0;
+        char *v = strchr(l, '=');
+        if (l[0] == '#' || !v) continue;
+        *v++ = 0;
+        if (!strcmp(l, "RESOLUCION")) { int w, h; if (sscanf(v, "%dx%d", &w, &h) == 2 && w >= 320 && w <= 1920 && h >= 180 && h <= 1080) { g_res_w = w; g_res_h = h; } }
+        else if (*v) setenv(l, v, 1); else unsetenv(l);
+        plog("opcion %s=%s", l, v);
+    }
+    fclose(f);
 }
 
 int main(void) {
@@ -274,7 +302,7 @@ int main(void) {
     /* 0.26: otra vez encendido. La 0.25 volvio a perder la GPU (mmu fault en ..c7a78000) con la liberacion aplazada
        puesta; si pasa de nuevo, esta lista dice si esa direccion era memoria ya liberada o es otra cosa. */
     /* apagado en The Forest: anota cada reserva en la SD; encender solo si se pierde la GPU */
-    setenv("DXVK_HUD", "fps", 1);   /* contador de FPS de DXVK en pantalla (como en Android) */
+    opciones();
     /* (sin MESA_LOG_FILE: Mesa abria el mismo archivo otra vez y se pisaban; sus errores van a stderr = este archivo)
        Las mejoras experimentales de NVK hechas para FH2/prototype2 (dibujo por partes, set 4 por diferencias) se
        apagan: Payback 3 no las pide y son sospechosas de la GPU perdida. */
@@ -303,12 +331,14 @@ int main(void) {
             /* el juego corre en su propio hilo (SDL_main); aqui solo mantenemos vivo el applet */
             svcSleepThread(16000000);
             static int vueltas;
+            if (vueltas % 32 == 0) plog_flush();   /* ~cada 0.5 s: el log a la SD desde aqui, sin frenar al juego */
             if (++vueltas % 600 == 0) {   /* cada ~10 s */
                 extern void vk_dx_report(void), vk_cache_tick(void); extern unsigned g_gc_stops;
                 u64 tot = 0, usa = 0; svcGetInfo(&tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0); svcGetInfo(&usa, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
                 struct mallinfo mi = mallinfo();
                 plog("estado: heap %u MB en uso de %llu MB del proceso, %u paradas del GC", (unsigned)((size_t)mi.uordblks >> 20), (unsigned long long)(tot >> 20), g_gc_stops);
                 vk_dx_report(); vk_cache_tick(); (void)usa;
+                { extern void compat_cpu_report(void); compat_cpu_report(); }
             }
         }
     }

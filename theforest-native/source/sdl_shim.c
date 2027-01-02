@@ -22,7 +22,7 @@ void *SDL_CreateWindow(const char *title, int w, int h, uint64_t flags) {
     plog("[sdl] SDL_CreateWindow('%s', %d, %d, 0x%llx)", title ? title : "?", w, h, (unsigned long long)flags);
     return g_window;
 }
-bool SDL_GetWindowSizeInPixels(void *win, int *w, int *h) { (void)win; if (w) *w = 1280; if (h) *h = 720; return true; }
+bool SDL_GetWindowSizeInPixels(void *win, int *w, int *h) { extern int g_res_w, g_res_h; (void)win; if (w) *w = g_res_w; if (h) *h = g_res_h; return true; }
 uint32_t SDL_GetWindowProperties(void *win) { (void)win; return 0x1001; }
 void *SDL_GetPointerProperty(uint32_t props, const char *name, void *def) {
     (void)props; (void)def;

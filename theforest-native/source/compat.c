@@ -196,6 +196,7 @@ FILE *funopen(const void *, int (*)(void *, char *, int), int (*)(void *, const 
 #endif
 static int is_save_path(const char *p) { return !strncmp(p, ROOT "/", sizeof(ROOT)); }
 
+static FILE *g_modlog;
 void *compat_fopen(const char *p, const char *m) {
     FIX(p);
     if (m && is_save_path(p)) {
@@ -250,10 +251,18 @@ real:;
     FILE *f = fopen(p, m);
     if (f && m && m[0] == 'r') setvbuf(f, NULL, _IOFBF, 64 * 1024);   /* leer la SD en pedazos grandes */
     if (!f) compat_note_missing("archivo", p, m);
+    if (f && m && m[0] != 'r' && strstr(p, "runtime.log")) g_modlog = f;
     return f;
 }
 size_t compat_fwrite(const void *b, size_t s, size_t n, void *f) { return fwrite(b, s, n, mapf(f)); }
-int compat_fflush(void *f) { return f ? fflush(mapf(f)) : fflush(NULL); }
+int compat_fflush(void *f) {
+    if (f && f == (void *)g_modlog) {   /* el mod vacia su runtime.log en cada linea (unos 60 ms en la SD): una vez por segundo basta */
+        static u64 last; u64 now = armTicksToNs(armGetSystemTick());
+        if (now - last < 1000000000ull) return 0;
+        last = now;
+    }
+    return f ? fflush(mapf(f)) : fflush(NULL);
+}
 int compat_fputc(int c, void *f) { return fputc(c, mapf(f)); }
 int compat_ferror(void *f) { return ferror(mapf(f)); }
 int compat_vfprintf(void *f, const char *fmt, va_list ap) { return vfprintf(mapf(f), fmt, ap); }
@@ -313,18 +322,11 @@ int compat_open(const char *p, int fl, ...) {
     if (fl & 0x400) nf |= O_APPEND;
     int fd = open(p, nf, 0644);
     if (fd < 0) compat_note_missing("archivo (open)", p, (fl & 3) ? "escritura" : "lectura");
+    { extern void lector_open(int, int); lector_open(fd, (fl & 3) == 0 && strstr(p, "/game/") != NULL); }
     return fd;
 }
-static Mutex g_pread_mtx;
-long compat_pread64(int fd, void *buf, size_t n, long off) {
-    mutexLock(&g_pread_mtx);
-    off_t cur = lseek(fd, 0, SEEK_CUR);
-    long r = -1;
-    if (lseek(fd, off, SEEK_SET) >= 0) r = read(fd, buf, n);
-    lseek(fd, cur, SEEK_SET);
-    mutexUnlock(&g_pread_mtx);
-    return r;
-}
+long lector_pread(int fd, void *b, size_t n, long off);
+long compat_pread64(int fd, void *buf, size_t n, long off) { return lector_pread(fd, buf, n, off); }
 
 /* struct stat de bionic arm64 (128 bytes): el tamano va en el offset 48 */
 static void fill_bionic_stat(void *out, const struct stat *s) {
@@ -520,10 +522,12 @@ int compat_clock_gettime(int id, BTs *ts) {
     ts->sec = (long)(ns / 1000000000ull); ts->nsec = (long)(ns % 1000000000ull);
     return 0;
 }
-int compat_nanosleep(const BTs *r, BTs *rem) { svcSleepThread((s64)r->sec * 1000000000ll + r->nsec); if (rem) rem->sec = rem->nsec = 0; return 0; }
-int compat_usleep(unsigned us) { svcSleepThread((s64)us * 1000); return 0; }
+/* 0 = ceder el turno: -1 deja que entre tambien un hilo de otro nucleo (0 solo miraba el propio) */
+static void dormir(s64 ns) { svcSleepThread(ns > 0 ? ns : YieldType_WithCoreMigration); }
+int compat_nanosleep(const BTs *r, BTs *rem) { dormir((s64)r->sec * 1000000000ll + r->nsec); if (rem) rem->sec = rem->nsec = 0; return 0; }
+int compat_usleep(unsigned us) { dormir((s64)us * 1000); return 0; }
 unsigned compat_sleep(unsigned s) { svcSleepThread((s64)s * 1000000000ll); return 0; }
-int compat_sched_yield(void) { svcSleepThread(0); return 0; }
+int compat_sched_yield(void) { dormir(0); return 0; }
 long compat_gettid(void) { return (long)(uintptr_t)threadGetSelf(); }
 long compat_sysconf(int n) {
     switch (n) {
@@ -1020,6 +1024,10 @@ int compat_pthread_attr_destroy(void *a) { (void)a; return 0; }
 int compat_pthread_attr_setstacksize(void *a, size_t s) { *(size_t *)((char *)a + 16) = s; return 0; }
 int compat_pthread_attr_setdetachstate(void *a, int st) { if (st) *(unsigned *)a |= 1; else *(unsigned *)a &= ~1u; return 0; }
 
+/* Prioridad 0x3B (59): es la unica en la que el kernel reparte el tiempo entre hilos iguales (cada 10 ms). Con 0x2C y el
+   hilo clavado a un nucleo, uno que trabajaba sin parar dejaba sin correr a los demas de ese nucleo aunque hubiera
+   otros libres (un nucleo al 100 % y el resto en 0, pantalla negra). */
+#define HILO_PRIO 0x3B
 int compat_pthread_create(unsigned long *out, const void *a, void *(*fn)(void *), void *arg) {
     size_t stack = 1 << 20; int det = 0;
     if (a) { stack = *(const size_t *)((const char *)a + 16); det = *(const unsigned *)a & 1; }
@@ -1034,7 +1042,8 @@ int compat_pthread_create(unsigned long *out, const void *a, void *(*fn)(void *)
     u64 mask = 0; svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0); mask &= 0xf;
     int core = -2;
     if (mask) { do { next_core = (next_core + 1) & 3; } while (!(mask & (1u << next_core))); core = next_core; }
-    if (R_FAILED(threadCreate(&r->t, th_entry, r, NULL, stack, 0x2C, core))) { free(r); return EAGAIN; }
+    if (R_FAILED(threadCreate(&r->t, th_entry, r, NULL, stack, HILO_PRIO, core))) { free(r); return EAGAIN; }
+    if (mask) svcSetThreadCoreMask(r->t.handle, core, (u32)mask);   /* libre de moverse a un nucleo desocupado */
     if (R_FAILED(threadStart(&r->t))) { threadClose(&r->t); free(r); return EAGAIN; }
     r->started = 1;
     *out = (unsigned long)(uintptr_t)r;
@@ -1078,6 +1087,7 @@ extern char __libnx_exception_entry[], g_fx_code_end[];
 typedef struct { void *next; unsigned long id; int sig, pad; uint64_t last_stop; uint64_t stack_ptr; } GcThread;   /* +0x10 sig, +0x18, +0x20 */
 _Static_assert(offsetof(GcThread, last_stop) == 0x18 && offsetof(GcThread, stack_ptr) == 0x20, "GC_Thread_Rep de libmain");
 unsigned g_gc_stops;
+static Mutex g_stop_mtx;   /* la parada del GC y el medidor de hilos no deben pausar el mismo hilo a la vez */
 int compat_pthread_kill(unsigned long th, int sig) {
     ThRec *r = (ThRec *)(uintptr_t)th;
     if (sig != GC_SIG_SUSPEND && sig != GC_SIG_RESTART) return 0;
@@ -1095,15 +1105,17 @@ int compat_pthread_kill(unsigned long th, int sig) {
         semaphoreSignal(ack);
         return 0;
     }
+    mutexLock(&g_stop_mtx);
     static ThreadContext c;                                /* solo el hilo del GC pasa por aqui */
     for (;;) {
-        if (R_FAILED(svcSetThreadActivity(r->t.handle, ThreadActivity_Paused))) return 3;   /* ESRCH: ya termino */
-        if (R_FAILED(svcGetThreadContext3(&c, r->t.handle))) { svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable); return 3; }
+        if (R_FAILED(svcSetThreadActivity(r->t.handle, ThreadActivity_Paused))) { mutexUnlock(&g_stop_mtx); return 3; }   /* ESRCH: ya termino */
+        if (R_FAILED(svcGetThreadContext3(&c, r->t.handle))) { svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable); mutexUnlock(&g_stop_mtx); return 3; }
         uintptr_t pc = c.pc.x;
         if (!g_fx_busy && !(pc >= (uintptr_t)__libnx_exception_entry && pc < (uintptr_t)g_fx_code_end)) break;
         svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable);   /* estaba en una excepcion: dejarla acabar */
         svcSleepThread(20000);
     }
+    mutexUnlock(&g_stop_mtx);
     uint64_t *save = (uint64_t *)((c.sp - 512) & ~15ull);
     for (int i = 0; i < 29; i++) save[i] = c.cpu_gprs[i].x;
     save[29] = c.fp; save[30] = c.lr; save[31] = 0;
@@ -1112,6 +1124,75 @@ int compat_pthread_kill(unsigned long th, int sig) {
     __atomic_add_fetch(&g_gc_stops, 1, __ATOMIC_RELAXED);
     semaphoreSignal(ack);
     return 0;
+}
+
+/* ---------- medidor: que hilo gasta el CPU y en que funcion ---------- */
+#include "jitmem.h"
+int compat_dladdr(void *addr, void *info);
+static ThRec g_sdl_rec;
+void compat_cpu_main(const Thread *t) { g_sdl_rec.t = *t; g_sdl_rec.started = 1; }
+typedef struct { uint64_t v[9]; int n; } Muestra;   /* [0] = pc, despues quien lo llamo */
+static void nombre(char *o, size_t n, uint64_t a) {
+    extern char __start__[]; struct { const char *f; void *b; const char *s; void *sa; } d = { 0 };
+    if (JIT_IN(a)) snprintf(o, n, "jit+%llx", (unsigned long long)(a - g_jit_base));
+    else if (compat_dladdr((void *)(uintptr_t)a, &d)) snprintf(o, n, "%s+%llx", strstr(d.f, "dxvk") ? "dxvk" : "mod", (unsigned long long)(a - (uint64_t)(uintptr_t)d.b));
+    else if (a >= (uint64_t)(uintptr_t)__start__ && a < (uint64_t)(uintptr_t)__start__ + (256u << 20)) snprintf(o, n, "nro+%llx", (unsigned long long)(a - (uint64_t)(uintptr_t)__start__));
+    else snprintf(o, n, "%llx", (unsigned long long)a);
+}
+static int muestra(ThRec *r, Muestra *m) {
+    static ThreadContext c; int ok = 0;
+    m->n = 0;
+    mutexLock(&g_stop_mtx);
+    if (R_SUCCEEDED(svcSetThreadActivity(r->t.handle, ThreadActivity_Paused))) {   /* falla si el GC ya lo tiene parado */
+        if (R_SUCCEEDED(svcGetThreadContext3(&c, r->t.handle))) {
+            ok = 1; m->v[m->n++] = c.pc.x; m->v[m->n++] = c.lr;
+            uint64_t lo = (uint64_t)(uintptr_t)r->t.stack_mirror, hi = lo + r->t.stack_sz, fp = c.fp;
+            while (m->n < 9 && fp >= lo && fp + 16 <= hi && !(fp & 7)) {
+                const uint64_t *f = (const uint64_t *)(uintptr_t)fp;
+                if (f[1] != c.lr) m->v[m->n++] = f[1];
+                if (f[0] <= fp) break;
+                fp = f[0];
+            }
+        }
+        svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable);
+    }
+    mutexUnlock(&g_stop_mtx);
+    return ok;
+}
+void compat_cpu_report(void) {
+    static struct { ThRec *r; u64 fn, t; } prev[MAXLIVE + 1], cur[MAXLIVE + 1];
+    static Muestra ms[24]; static u64 lt; static int vez;
+    extern volatile unsigned long g_rd_calls, g_rd_sd, g_rd_bytes, g_rd_ns; extern volatile unsigned g_jit_stores;
+    u64 now = armGetSystemTick(); int nc = 0, nh = 0; ThRec *top[3] = { 0 }; u64 tv[3] = { 0 }, tf[3] = { 0 };
+    if (++vez > 40 && vez % 6) return;
+    mutexLock(&g_live_mtx);
+    for (int i = -1; i < MAXLIVE; i++) {
+        ThRec *r = i < 0 ? (g_sdl_rec.started ? &g_sdl_rec : NULL) : g_live[i];
+        if (!r) continue;
+        u64 t = 0; nh++;
+        if (R_FAILED(svcGetInfo(&t, InfoType_ThreadTickCount, r->t.handle, TickCountInfo_Total))) continue;
+        u64 fn = (u64)(uintptr_t)r->fn, p = 0;
+        for (int k = 0; k < MAXLIVE + 1; k++) if (prev[k].r == r && prev[k].fn == fn) { p = prev[k].t; break; }
+        cur[nc].r = r; cur[nc].fn = fn; cur[nc++].t = t;
+        u64 d = t >= p ? t - p : 0;
+        for (int k = 0; k < 3; k++) if (d > tv[k]) { for (int j = 2; j > k; j--) { tv[j] = tv[j - 1]; top[j] = top[j - 1]; tf[j] = tf[j - 1]; } tv[k] = d; top[k] = r; tf[k] = fn; break; }
+    }
+    int nm[2] = { 0, 0 };                                    /* 0: el que mas gasta; 1: el principal, si es otro */
+    ThRec *quien[2] = { top[0], top[0] == &g_sdl_rec || !g_sdl_rec.started ? NULL : &g_sdl_rec };
+    for (int q = 0; q < 2; q++) for (int i = 0; quien[q] && i < (q ? 4 : 20); i++) { if (muestra(quien[q], &ms[q * 20 + nm[q]])) nm[q]++; svcSleepThread(3000000); }
+    mutexUnlock(&g_live_mtx);
+    u64 dt = now - lt; memset(prev, 0, sizeof prev); memcpy(prev, cur, sizeof cur[0] * (size_t)nc);
+    if (lt) {
+        char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos |", nh);
+        for (int i = 0; i < 3 && top[i]; i++) { nombre(a, sizeof a, tf[i]); k += snprintf(b + k, sizeof b - (size_t)k, " %s %u%%", top[i] == &g_sdl_rec ? "PRINCIPAL" : a, (unsigned)(tv[i] * 100 / dt)); }
+        plog("%s | lecturas %lu (a la SD %lu, %lu MB, %lu ms) | escrituras emuladas %u", b, g_rd_calls, g_rd_sd, g_rd_bytes >> 20, g_rd_ns / 1000000, g_jit_stores);
+        for (int q = 0; q < 2; q++) for (int i = 0; i < nm[q]; i += q ? 2 : 4) {
+            Muestra *m = &ms[q * 20 + i]; k = snprintf(b, sizeof b, "   %s:", q ? "principal" : "gasta mas");
+            for (int j = 0; j < m->n && k < (int)sizeof b - 50; j++) { nombre(a, sizeof a, m->v[j]); k += snprintf(b + k, sizeof b - (size_t)k, "%s%s", j ? " < " : " ", a); }
+            plog("%s", b);
+        }
+    }
+    lt = now;
 }
 int compat_pthread_equal(unsigned long a, unsigned long b) { return a == b; }
 int compat_pthread_setname_np(unsigned long t, const char *n) { (void)t; (void)n; return 0; }
