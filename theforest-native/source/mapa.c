@@ -61,7 +61,7 @@ int mapa_soltar(void *a, size_t n) {
 #include "log.h"
 #define GC_SPAN 0x40000000ull     /* 1 GB de direcciones; la memoria se pone de 8 en 8 MB */
 #define GC_TROZO (8u << 20)
-#define GC_TOPE (384u << 20)      /* si C# se descontrola, que falle C# y no todo el proceso */
+#define GC_TOPE (512u << 20)      /* si C# se descontrola, que falle C# y no todo el proceso */
 int g_gc_tope;
 static uintptr_t g_gb; static size_t g_gmap, g_gused; static int g_gst; static Mutex g_gm;
 size_t g_gc_mem;

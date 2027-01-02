@@ -1280,7 +1280,7 @@ extern volatile size_t g_gpu_mem;   /* vulkan_bridge.c */
 void compat_cpu_report(void) {
     static struct { ThRec *r; u64 fn, t; } prev[MAXLIVE + 1], cur[MAXLIVE + 1];
     static Muestra ms[24]; static u64 lt; static int vez;
-    extern volatile unsigned long g_rd_calls, g_rd_sd, g_rd_bytes, g_rd_ns; extern volatile unsigned g_jit_stores;
+    extern volatile unsigned long g_rd_calls, g_rd_sd, g_rd_bytes, g_rd_ns; extern volatile unsigned g_jit_stores, g_jit_viejo;
     u64 now = armGetSystemTick(); int nc = 0, nh = 0; ThRec *top[3] = { 0 }; u64 tv[3] = { 0 }, tf[3] = { 0 };
     if (++vez > 40 && vez % 6) return;
     mutexLock(&g_live_mtx);
@@ -1303,7 +1303,7 @@ void compat_cpu_report(void) {
     if (lt) {
         char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos, mmap %u MB, gc %u MB, gpu %u MB |", nh, (unsigned)(g_map_live >> 20), (unsigned)(g_gc_mem >> 20), (unsigned)(g_gpu_mem >> 20));
         for (int i = 0; i < 3 && top[i]; i++) { nombre(a, sizeof a, tf[i]); k += snprintf(b + k, sizeof b - (size_t)k, " %s %u%%", top[i] == &g_sdl_rec ? "PRINCIPAL" : a, (unsigned)(tv[i] * 100 / dt)); }
-        plog("%s | lecturas %lu (a la SD %lu, %lu MB, %lu ms) | escrituras emuladas %u", b, g_rd_calls, g_rd_sd, g_rd_bytes >> 20, g_rd_ns / 1000000, g_jit_stores);
+        plog("%s | lecturas %lu (a la SD %lu, %lu MB, %lu ms) | escrituras emuladas %u, codigo viejo %u", b, g_rd_calls, g_rd_sd, g_rd_bytes >> 20, g_rd_ns / 1000000, g_jit_stores, g_jit_viejo);
         for (int q = 0; q < 2; q++) for (int i = 0; i < nm[q]; i += q ? 2 : 4) {
             Muestra *m = &ms[q * 20 + i]; k = snprintf(b, sizeof b, "   %s:", q ? "principal" : "gasta mas");
             for (int j = 0; j < m->n && k < (int)sizeof b - 50; j++) { nombre(a, sizeof a, m->v[j]); k += snprintf(b + k, sizeof b - (size_t)k, "%s%s", j ? " < " : " ", a); }

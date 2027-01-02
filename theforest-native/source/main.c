@@ -12,6 +12,7 @@
 #include "imports.h"
 #include "jni_fake.h"
 #include "loader.h"
+#include "jitmem.h"
 #include "log.h"
 void compat_tls_setup(void);
 void fwd_revisar(void);
@@ -74,6 +75,7 @@ void __libnx_exception_handler(ThreadExceptionDump *c) {
     plog_crash("!!! EXCEPCION tipo %u  pc=+0x%llx lr=+0x%llx far=0x%llx esr=0x%x  (base=0x%llx)", c->error_desc,
          (unsigned long long)off_of(c->pc.x), (unsigned long long)off_of(c->lr.x), (unsigned long long)c->far.x, c->esr,
          (unsigned long long)g_so.base);
+    if (c->error_desc == 0x100) plog_crash("    instruccion: %08x %08x [%08x] %08x%s", ((u32 *)c->pc.x)[-2], ((u32 *)c->pc.x)[-1], ((u32 *)c->pc.x)[0], ((u32 *)c->pc.x)[1], JIT_IN(c->pc.x) ? " (codigo traducido)" : "");
     plog_crash("    hilo=%s sp=0x%llx fp=0x%llx", threadGetSelf() == g_main_thr ? "principal" : "del juego",
          (unsigned long long)c->sp.x, (unsigned long long)c->fp.x);
     for (int i = 0; i < 24; i += 4)
@@ -207,6 +209,7 @@ static int load_so(void) {
     /* pila x86 de cada hilo: 16 MB -> 2 MB (el juego en Windows usa 1 MB); la Switch la aparta completa */
     { int a = so_patch_word(&g_so, 0x9541c4, 0x52A02001u, 0x52A00401u), b = so_patch_word(&g_so, 0x9541f8, 0x52A02008u, 0x52A00408u);
       plog("pila x86 de 2 MB: %s", a == 1 && b == 1 ? "lista" : "no coincide"); }
+    { int k = so_patch_cache(&g_so); plog("refresco de codigo entre nucleos: %d lugares", k); if (k < 0) return -1; }
     { extern void linux_svc_entry(void); int k = so_patch_svc(&g_so, (void *)linux_svc_entry);
       plog("llamadas directas al sistema (svc) redirigidas: %d", k); if (k < 0) return -1; }
 #if 0  /* parches especificos de Payback3 (offsets de ese juego): no aplican a The Forest */

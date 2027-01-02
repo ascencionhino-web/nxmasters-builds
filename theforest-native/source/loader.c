@@ -282,6 +282,44 @@ int so_patch_svc(SoImage *so, void *entry) {
     return n;
 }
 
+/* Codigo nuevo (JIT) visto por todos los nucleos. "dc"/"ic" solo quedan completos con un "dsb" en el MISMO nucleo: si el
+   kernel mueve el hilo entre medio, otro nucleo puede ejecutar codigo viejo (instruccion invalida, a veces). Horizon lo
+   cubre solo si el hilo lo avisa con el byte +0x104 de su TLS de sistema (igual que armDCacheFlush de libnx): cada dc/ic
+   del mod pasa por un trampolin que lo pone en 1 y el isb del final lo regresa a 0. */
+int so_patch_cache(SoImage *so) {
+    int n = 0;
+    for (int k = 0; k < so->nsegs; k++) {
+        const SegPerm *sg = &so->segs[k];
+        if (!(sg->prot & PLAT_X) || sg->off == so->stub_off) continue;
+        uint64_t fin = sg->off + sg->size, hasta = 0;
+        if (fin > so->span) fin = so->span;
+        for (uint64_t off = sg->off; off + 4 <= fin; off += 4) {
+            uint32_t *w = (uint32_t *)(so->rw + off), op = *w, r = op & ~31u;
+            int dc = r == 0xD50B7B20u || r == 0xD50B7E20u, ic = r == 0xD50B7520u, isb = op == 0xD5033FDFu && off < hasta;
+            if (!dc && !ic && !isb) continue;
+            if (so->active || so->nstub >= SO_STUB_MAX) return -1;
+            int idx = so->nstub++;
+            uint64_t toff = so->stub_off + (uint64_t)idx * SO_STUB_SIZE;
+            int64_t to = (int64_t)toff - (int64_t)off, back = (int64_t)(off + 4) - (int64_t)(toff + 24);
+            if (to >= (1 << 27) || back < -(1 << 27)) return -1;
+            uint32_t *c = (uint32_t *)(so->rw + toff);
+            c[0] = 0xA9BF47F0u;                                  /* stp  x16, x17, [sp, #-16]! */
+            c[1] = 0xD53BD070u;                                  /* mrs  x16, tpidrro_el0 */
+            c[2] = isb ? 0x52800011u : 0x52800031u;              /* mov  w17, #0 / #1 */
+            c[3] = 0x39041211u;                                  /* strb w17, [x16, #0x104] */
+            c[4] = 0xA8C147F0u;                                  /* ldp  x16, x17, [sp], #16 */
+            c[5] = op;                                           /* la instruccion original */
+            c[6] = 0x14000000u | ((uint32_t)(back >> 2) & 0x3FFFFFFu);
+            so->stub_name[idx] = strdup("cache");
+            *w = 0x14000000u | ((uint32_t)(to >> 2) & 0x3FFFFFFu);
+            if (ic) hasta = off + 16 * 4;
+            if (isb) hasta = 0;
+            n++;
+        }
+    }
+    return n;
+}
+
 /* Cambia el "bl" en +off (si es el esperado) por un bl a un trampolin que salta a entry (codigo nuestro, lejos). */
 static int patch_far(SoImage *so, uint64_t off, uint32_t expect, void *entry, uint32_t opc);
 int so_patch_bl(SoImage *so, uint64_t off, uint32_t expect, void *entry) { return patch_far(so, off, expect, entry, 0x94000000u); }

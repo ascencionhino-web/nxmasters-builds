@@ -61,9 +61,23 @@ void sig_enter(int sig, void *info, BUcontext *u) {
     void (*h)(int, void *, void *) = (void (*)(int, void *, void *))g_act[sig].handler;
     if ((uintptr_t)h > 1) h(sig, info, u);
 }
-volatile unsigned g_jit_stores;
+volatile unsigned g_jit_stores, g_jit_viejo;
 int fault_fix(FaultRegs *r) {
     uint32_t ec = r->esr >> 26;
+    if (ec == 0) {                                  /* instruccion invalida en codigo traducido: puede ser una copia vieja en la cache de este nucleo */
+        static uint64_t ult; static int veces;
+        if (!JIT_IN(r->pc)) return 0;
+        if (r->pc != ult) { ult = r->pc; veces = 0; }
+        if (++veces > 64) return 0;
+#ifdef __aarch64__
+        for (uint64_t a = r->pc & ~63ull, i = 0; i < 2; i++, a += 64) __asm__ volatile("dc civac, %0" :: "r"(a));
+        __asm__ volatile("dsb ish");
+        for (uint64_t a = r->pc & ~63ull, i = 0; i < 2; i++, a += 64) __asm__ volatile("ic ivau, %0" :: "r"(a));
+        __asm__ volatile("dsb ish; isb");
+#endif
+        g_jit_viejo++;
+        return 1;
+    }
     if (ec == 0x24 && (r->esr & 0x40) && JIT_IN(r->far) && jit_emulate_store(r)) { g_jit_stores++; return 1; }
     if (r->far == SIGRET_FAR && r->pc == (uint64_t)(uintptr_t)sig_tramp_trap) {
         const BUcontext *u = (const BUcontext *)(uintptr_t)r->x[0];

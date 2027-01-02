@@ -44,6 +44,7 @@ int so_activate(SoImage *so, char *err, size_t errn);
 /* Cambia cada "svc #0" (llamada directa al sistema de Linux, con mov w8,#n justo antes) del codigo del juego por un salto a
    un trampolin que llama entry() con x8 = numero de syscall. Devuelve cuantos cambio, o -1 si no caben. */
 int so_patch_svc(SoImage *so, void *entry);
+int so_patch_cache(SoImage *so);
 int so_patch_b(SoImage *so, uint64_t off, uint32_t expect, void *entry);
 int so_patch_bl(SoImage *so, uint64_t off, uint32_t expect, void *entry);
 int so_patch_word(SoImage *so, uint64_t off, uint32_t expect, uint32_t val);   /* 1 = parcheado, 0 = no coincide */

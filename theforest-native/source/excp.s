@@ -21,7 +21,8 @@ __libnx_exception_entry:
     cmp w3, #0x24                   /* data abort de usuario */
     b.eq 2f
     cmp w3, #0x20                   /* instruction abort de usuario */
-    b.ne orig_exception_entry
+    b.eq 2f
+    cbnz w3, orig_exception_entry   /* 0 = instruccion invalida */
 2:
     adrp x2, g_fx_busy
     mov w3, #1
