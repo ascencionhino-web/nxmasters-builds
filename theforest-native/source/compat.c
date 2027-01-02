@@ -554,23 +554,33 @@ int compat_strerror_r(int e, char *buf, size_t n) { if (n) { strncpy(buf, strerr
    TPIDR_EL0 vale 0 (libnx usa TPIDRRO_EL0), por eso fallaba con far=0x28. Cada hilo que corre codigo del juego
    necesita su propio bloque de ranuras. */
 static uint64_t g_main_tls[16];
+/* Marca en t[2] para reconocer "mis" bloques TLS (los que arma compat_tls_setup). El resolver
+   TLSDESC la usa para el camino rapido. */
+#define TLS_MAGIC 0x54465f544c53ULL   /* "TF_TLS" */
+
+/* Arma un bloque TLS del modulo: ranuras bionic + copia de .tdata en +tls_boff. Devuelve el
+   puntero-de-hilo (tp); el TLS del modulo queda en tp + g_tls_boff. NULL si no hay memoria. */
+static uint8_t *tls_make_block(void) {
+    size_t boff = g_tls_boff, msz = g_tls_memsz;
+    size_t total = 128 + boff + msz + 128;
+    uint8_t *raw = calloc(1, total);
+    if (!raw) return NULL;
+    uintptr_t tp = ((uintptr_t)raw + 128 + 127) & ~(uintptr_t)127;   /* tp alineado a 128 */
+    uint64_t *t = (uint64_t *)tp;
+    t[1] = (uint64_t)compat_gettid();   /* ranura 1: id del hilo */
+    t[2] = TLS_MAGIC;                    /* marca: este tp es un bloque nuestro */
+    t[5] = compat_stack_guard;          /* ranura 5: stack guard */
+    if (g_tls_filesz)
+        memcpy((void *)(tp + boff), (void *)(uintptr_t)(g_game_base + g_tls_vaddr), g_tls_filesz);
+    return (uint8_t *)tp;
+}
+
 void compat_tls_setup(void) {
-    extern uint64_t g_tls_vaddr; extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
-    extern uint64_t g_game_base;
-    /* Si el .so ya cargo y trae TLS propio (.tdata/.tbss), el bloque va en TPIDR_EL0 + tls_boff,
-       despues de las ranuras bionic. Cada hilo del juego recibe su propia copia. */
+    /* Si el .so ya cargo y trae TLS propio (.tdata/.tbss), cada hilo nuestro recibe su bloque y
+       TPIDR_EL0 apunta a el (el TLS del modulo queda en tp + tls_boff). */
     if (g_tls_memsz && g_game_base) {
-        size_t boff = g_tls_boff, msz = g_tls_memsz;
-        size_t total = 128 + boff + msz + 128;
-        uint8_t *raw = calloc(1, total);
-        if (!raw) return;
-        uintptr_t tp = ((uintptr_t)raw + 128 + 127) & ~(uintptr_t)127;   /* tp alineado a 128 */
-        uint64_t *t = (uint64_t *)tp;
-        t[1] = (uint64_t)compat_gettid();   /* ranura 1: id del hilo */
-        t[5] = compat_stack_guard;          /* ranura 5: stack guard */
-        if (g_tls_filesz)
-            memcpy((void *)(tp + boff), (void *)(uintptr_t)(g_game_base + g_tls_vaddr), g_tls_filesz);
-        /* el resto del bloque (.tbss) ya quedo en 0 por calloc */
+        uint8_t *tp = tls_make_block();
+        if (!tp) return;
         __asm__ volatile("msr tpidr_el0, %0" :: "r"(tp));
         return;
     }
@@ -582,6 +592,30 @@ void compat_tls_setup(void) {
     t[1 + 5] = compat_stack_guard;           /* ranura 5: stack guard (el mismo valor que __stack_chk_guard) */
     uint64_t v = (uint64_t)(uintptr_t)(t + 1); /* TPIDR_EL0 apunta a la ranura 0; la -1 queda antes */
     __asm__ volatile("msr tpidr_el0, %0" :: "r"(v));
+}
+
+/* Helper del resolver TLSDESC (lo llama tlsdesc.s). desc[1] = tls_boff + offset de la variable,
+   es decir el desplazamiento desde el tp de un bloque nuestro. Devuelve el offset a sumar al
+   TPIDR_EL0 ACTUAL para llegar a la variable, sea cual sea el hilo:
+   - hilo nuestro (tp marcado): devuelve desc[1] tal cual (camino rapido).
+   - hilo ajeno (p.ej. de NVK, sin bloque): usa un bloque de respaldo compartido y devuelve
+     (respaldo + desc[1]) - tp, para que [tp + offset] caiga en el respaldo y no se salga.
+   Asi los accesos TLS del mod nunca fallan aunque el hilo no haya pasado por compat_tls_setup. */
+static uint8_t *g_tls_fallback;
+static Mutex g_tls_fb_mtx;
+uint64_t tlsdesc_resolve(const uint64_t *desc) {
+    uintptr_t tp;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+    if (tp && ((const uint64_t *)tp)[2] == TLS_MAGIC) return desc[1];   /* hilo nuestro */
+    uint8_t *fb = g_tls_fallback;
+    if (!fb) {
+        mutexLock(&g_tls_fb_mtx);
+        if (!g_tls_fallback) g_tls_fallback = tls_make_block();
+        fb = g_tls_fallback;
+        mutexUnlock(&g_tls_fb_mtx);
+    }
+    if (!fb) return desc[1];
+    return ((uintptr_t)fb + desc[1]) - tp;
 }
 long compat_zero(void) { return 0; }
 long compat_minus1(void) { return -1; }
