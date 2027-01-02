@@ -321,7 +321,7 @@ int main(void) {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad; padInitializeDefault(&pad);
     { extern void input_init(void); input_init(); }
-    plog("The Forest NX (nativo) 0.1 - Etapa A: cargar libmain.so");
+    plog("The Forest NX (nativo) 0.1 - Etapa A: cargar libmain.so - version " __DATE__ " " __TIME__);
     fwd_revisar();
     int ok = load_so() == 0;
     if (ok) compat_tls_setup();   /* rehacer el TLS del hilo principal ya con el bloque del modulo */

@@ -92,9 +92,34 @@ char compat_sf_buf[4096];
 void *compat_stdout_var = compat_sf_buf + 1024;
 void *compat_stderr_var = compat_sf_buf + 2048;
 unsigned long compat_stack_guard = 0x2b992ddfa2326947ul;
-static FILE *mapf(void *f) {
-    if ((char *)f >= compat_sf_buf && (char *)f < compat_sf_buf + sizeof compat_sf_buf) return g_log ? g_log : stdout;
-    return (FILE *)f;
+/* stdout/stderr del juego no son FILE de verdad: su texto se junta por lineas y va al log con plog. (Antes se escribia con
+   el FILE del log mientras plog usaba el descriptor: se encimaban y salia basura a la mitad del archivo.) */
+static int es_std(const void *f) { return (const char *)f >= compat_sf_buf && (const char *)f < compat_sf_buf + sizeof compat_sf_buf; }
+static void std_out(const char *s, size_t n) {
+    static Mutex m; static char l[1000]; static size_t k;
+    mutexLock(&m);
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] != '\n' && k < sizeof l - 1) l[k++] = s[i];
+        if (s[i] == '\n' || k == sizeof l - 1) { l[k] = 0; if (k) plog("%s", l); k = 0; }
+    }
+    mutexUnlock(&m);
+}
+static int std_vf(const char *fmt, va_list ap) { char b[2048]; int n = vsnprintf(b, sizeof b, fmt, ap); if (n > 0) std_out(b, (size_t)n < sizeof b ? (size_t)n : sizeof b - 1); return n; }
+int compat_vprintf(const char *fmt, va_list ap) { return std_vf(fmt, ap); }
+int compat_printf(const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = std_vf(fmt, ap); va_end(ap); return r; }
+int compat_puts(const char *s) { std_out(s, strlen(s)); std_out("\n", 1); return 0; }
+int compat_putchar(int c) { char x = (char)c; std_out(&x, 1); return c; }
+int compat_fputs(const char *s, void *f) { if (es_std(f)) { std_out(s, strlen(s)); return 0; } return fputs(s, f); }
+
+/* ---------- malloc como en Android ----------
+   Desde Android 11 la memoria nueva viene en ceros y el programa se acostumbra; la de newlib trae lo que hubiera antes:
+   fallos que salen a veces. */
+void *compat_malloc(size_t n) { void *p = malloc(n); if (p) memset(p, 0, n); return p; }
+void *compat_realloc(void *p, size_t n) {
+    if (!p) return compat_malloc(n);
+    size_t v = malloc_usable_size(p); void *q = realloc(p, n);
+    if (q && n > v) memset((char *)q + v, 0, n - v);
+    return q;
 }
 /* archivos que el juego intenta abrir y no existen: cada nombre distinto una vez (hasta 64). Antes solo se veian los
    primeros 8 assets, y eran todos el mismo .spv opcional: si el juego espera un archivo que falta, no se veia. */
@@ -300,19 +325,19 @@ real:;
     if (f && m && m[0] != 'r' && strstr(p, "runtime.log")) g_modlog = f;
     return f;
 }
-size_t compat_fwrite(const void *b, size_t s, size_t n, void *f) { return fwrite(b, s, n, mapf(f)); }
+size_t compat_fwrite(const void *b, size_t s, size_t n, void *f) { if (es_std(f)) { std_out(b, s * n); return n; } return fwrite(b, s, n, f); }
 int compat_fflush(void *f) {
     if (f && f == (void *)g_modlog) {   /* el mod vacia su runtime.log en cada linea (unos 60 ms en la SD): una vez por segundo basta */
         static u64 last; u64 now = armTicksToNs(armGetSystemTick());
         if (now - last < 1000000000ull) return 0;
         last = now;
     }
-    return f ? fflush(mapf(f)) : fflush(NULL);
+    return es_std(f) ? 0 : fflush(f);
 }
-int compat_fputc(int c, void *f) { return fputc(c, mapf(f)); }
-int compat_ferror(void *f) { return ferror(mapf(f)); }
-int compat_vfprintf(void *f, const char *fmt, va_list ap) { return vfprintf(mapf(f), fmt, ap); }
-int compat_fprintf(void *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vfprintf(mapf(f), fmt, ap); va_end(ap); return r; }
+int compat_fputc(int c, void *f) { return es_std(f) ? compat_putchar(c) : fputc(c, f); }
+int compat_ferror(void *f) { return es_std(f) ? 0 : ferror((FILE *)f); }
+int compat_vfprintf(void *f, const char *fmt, va_list ap) { return es_std(f) ? std_vf(fmt, ap) : vfprintf(f, fmt, ap); }
+int compat_fprintf(void *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = compat_vfprintf(f, fmt, ap); va_end(ap); return r; }
 /* borrar: si el archivo esta en la cache, se marca borrado (el hilo lo borra de la SD). Si no, se borra de verdad y se
    recuerda que ya no existe, para que el siguiente borrado del mismo archivo no vuelva a tocar la SD. */
 static int w_remove(const char *p) {
@@ -434,7 +459,7 @@ void *compat_readdir(void *d) {
 #include "loader.h"
 extern SoImage g_so;
 /* ---------- memoria ---------- */
-int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; *out = p; return 0; }
+int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; memset(p, 0, n); *out = p; return 0; }
 static void mmap_readinto(void *dst, size_t len, int fd, long off) {
     if (fd < 0) return;
     size_t done = 0;
@@ -968,15 +993,22 @@ int compat_pthread_rwlock_unlock(void *l) { rmutexUnlock(RMTX(l)); return 0; }
 
 /* claves por hilo */
 #define MAXKEYS 64
-static int g_key_used[MAXKEYS];
+static int g_key_used[MAXKEYS]; static void (*g_key_dtor[MAXKEYS])(void *);
 static __thread void *t_key_val[MAXKEYS];
 static Mutex g_key_mtx;
 int compat_pthread_key_create(unsigned *k, void (*d)(void *)) {
-    (void)d; mutexLock(&g_key_mtx);
-    for (unsigned i = 0; i < MAXKEYS; i++) if (!g_key_used[i]) { g_key_used[i] = 1; *k = i; mutexUnlock(&g_key_mtx); return 0; }
+    mutexLock(&g_key_mtx);
+    for (unsigned i = 0; i < MAXKEYS; i++) if (!g_key_used[i]) { g_key_used[i] = 1; g_key_dtor[i] = d; *k = i; mutexUnlock(&g_key_mtx); return 0; }
     mutexUnlock(&g_key_mtx); return EAGAIN;
 }
-int compat_pthread_key_delete(unsigned k) { if (k < MAXKEYS) g_key_used[k] = 0; return 0; }
+int compat_pthread_key_delete(unsigned k) { if (k < MAXKEYS) { g_key_used[k] = 0; g_key_dtor[k] = NULL; } return 0; }
+/* al terminar un hilo: la limpieza que registro cada clave (Mono da de baja ahi sus hilos) */
+static void claves_fin(void) {
+    for (int v = 0, hubo = 1; v < 4 && hubo; v++) {
+        hubo = 0;
+        for (int i = 0; i < MAXKEYS; i++) { void *x = t_key_val[i]; void (*d)(void *) = g_key_dtor[i]; if (x && d && g_key_used[i]) { t_key_val[i] = NULL; d(x); hubo = 1; } }
+    }
+}
 int compat_pthread_setspecific(unsigned k, const void *v) { if (k >= MAXKEYS) return EINVAL; t_key_val[k] = (void *)v; return 0; }
 void *compat_pthread_getspecific(unsigned k) { return k < MAXKEYS ? t_key_val[k] : NULL; }
 
@@ -1123,6 +1155,7 @@ static void th_entry(void *p) {
     static int nlog; int lg = __atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 40;
     if (lg) plog("hilo del juego empieza: %p", (void *)r->fn);
     r->ret = r->fn(r->arg);
+    claves_fin();
     live_set(r, 0);
     if (lg) plog("hilo del juego termino: %p", (void *)r->fn);
     muerto(r, 1);
@@ -1159,6 +1192,7 @@ int compat_pthread_create(unsigned long *out, const void *a, void *(*fn)(void *)
     int core = -2;
     if (mask) { do { next_core = (next_core + 1) & 3; } while (!(mask & (1u << next_core))); core = next_core; }
     if (R_FAILED(threadCreate(&r->t, th_entry, r, NULL, stack, HILO_PRIO, core))) { free(r); return EAGAIN; }
+    if (r->t.stack_mirror && r->t.stack_sz > 0x4000) memset(r->t.stack_mirror, 0, r->t.stack_sz - 0x2000);   /* pila en ceros, como en Linux (arriba van los datos de arranque) */
     if (mask) svcSetThreadCoreMask(r->t.handle, core, (u32)mask);   /* libre de moverse a un nucleo desocupado */
     if (R_FAILED(threadStart(&r->t))) { threadClose(&r->t); free(r); return EAGAIN; }
     r->started = 1;

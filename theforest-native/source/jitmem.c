@@ -73,6 +73,6 @@ void jit_mem_sync(void *a, size_t size) {
 }
 
 /* imports del juego: si el destino es codigo, se escribe por la otra cara */
-void *compat_memcpy(void *d, const void *s, size_t n) { memcpy(JIT_W(d), s, n); return d; }
+void *compat_memcpy(void *d, const void *s, size_t n) { memmove(JIT_W(d), s, n); return d; }   /* en Android memcpy aguanta zonas encimadas */
 void *compat_memmove(void *d, const void *s, size_t n) { memmove(JIT_W(d), JIT_W(s), n); return d; }
 void *compat_memset(void *d, int c, size_t n) { memset(JIT_W(d), c, n); return d; }

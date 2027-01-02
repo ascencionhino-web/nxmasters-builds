@@ -51,8 +51,14 @@ long compat_writev(int fd, const struct tfx_iovec *iov, int cnt) {
 
 struct tfx_ts { long sec; long nsec; };
 int compat_clock_nanosleep(int clk, int flags, const struct tfx_ts *req, struct tfx_ts *rem) {
-    (void)clk; (void)flags; (void)rem;
-    if (req) svcSleepThread((u64)req->sec * 1000000000ULL + (u64)req->nsec);
+    (void)rem;
+    if (!req) return 0;
+    s64 ns = (s64)req->sec * 1000000000LL + req->nsec;
+    if (flags & 1) {   /* TIMER_ABSTIME: "despierta a tal hora". El mezclador de sonido lo usa; tomado como duracion dormia minutos */
+        struct tfx_ts now; extern int compat_clock_gettime(int, void *);
+        compat_clock_gettime(clk, &now); ns -= (s64)now.sec * 1000000000LL + now.nsec;
+    }
+    if (ns > 0) svcSleepThread(ns);
     return 0;
 }
 

@@ -35,6 +35,18 @@ static void note(const BUcontext *u) {
     plog_crash("[segv %d] pc=0x%llx (libmain+0x%llx) lr=+0x%llx far=0x%llx jit=%d", k, (unsigned long long)u->pc, (unsigned long long)(u->pc - b),
                (unsigned long long)(u->regs[30] - b), (unsigned long long)u->fault_address, JIT_IN(u->pc));
     if (k >= 8) return;
+    if (k) {   /* el 0 es la prueba del GC de Mono: normal */
+        for (int i = 0; i < 31; i += 6) plog_crash("    x%-2d %llx %llx %llx %llx %llx %llx", i, (unsigned long long)u->regs[i], i + 1 < 31 ? (unsigned long long)u->regs[i + 1] : 0ull, i + 2 < 31 ? (unsigned long long)u->regs[i + 2] : 0ull,
+            i + 3 < 31 ? (unsigned long long)u->regs[i + 3] : 0ull, i + 4 < 31 ? (unsigned long long)u->regs[i + 4] : 0ull, i + 5 < 31 ? (unsigned long long)u->regs[i + 5] : 0ull);
+        uint64_t l = u->regs[30];
+        if (JIT_IN(l) && !(l & 3)) { const uint32_t *w = (const uint32_t *)(l - 32); plog_crash("    codigo antes de lr: %08x %08x %08x %08x %08x %08x %08x %08x", w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); }
+        for (int i = 0; i < 2; i++) {   /* objeto (x0) y su tabla */
+            uint64_t o = u->regs[0]; if (i) { if (!stack_ok(o, o + 8)) break; o = *(const uint64_t *)o; }
+            if (o < 0x10000 || (o & 7) || !stack_ok(o - 64, o + 32)) break;
+            const uint64_t *q = (const uint64_t *)(o - 64);
+            plog_crash("    en %llx-40: %llx %llx %llx %llx %llx %llx %llx %llx | %llx %llx", (unsigned long long)o, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5], (unsigned long long)q[6], (unsigned long long)q[7], (unsigned long long)q[8], (unsigned long long)q[9]);
+        }
+    }
     uint64_t fp = u->regs[29], sp = u->sp;
     for (int i = 0; i < 8 && fp && !(fp & 7) && fp >= sp && fp - sp < (4u << 20); i++) {
         const uint64_t *f = (const uint64_t *)fp;
