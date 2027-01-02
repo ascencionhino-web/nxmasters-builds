@@ -606,6 +606,15 @@ void compat_tls_setup(void) {
    Asi los accesos TLS del mod nunca fallan aunque el hilo no haya pasado por compat_tls_setup. */
 static uint8_t *g_tls_fallback;
 static Mutex g_tls_fb_mtx;
+/* Se reserva el bloque de respaldo EN EL HILO PRINCIPAL al cargar (contexto seguro), para que el
+   resolver nunca tenga que reservar memoria dentro de un hilo ajeno de NVK (donde calloc puede
+   fallar/reentrar). Lo llama main tras cargar el .so. */
+void compat_tls_prealloc(void) {
+    if (!g_tls_fallback && g_tls_memsz && g_game_base) {
+        g_tls_fallback = tls_make_block();
+        plog("tls respaldo pre-reservado: %p (boff=0x%zx memsz=0x%zx)", (void *)g_tls_fallback, g_tls_boff, g_tls_memsz);
+    }
+}
 uint64_t tlsdesc_resolve(const uint64_t *desc) {
     uintptr_t tp;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
@@ -617,6 +626,10 @@ uint64_t tlsdesc_resolve(const uint64_t *desc) {
         fb = g_tls_fallback;
         mutexUnlock(&g_tls_fb_mtx);
     }
+    static int nlog;
+    if (nlog < 5) { nlog++; plog("tlsdesc ajeno: tp=0x%llx tp2=0x%llx fb=%p desc1=0x%llx",
+        (unsigned long long)tp, (unsigned long long)(tp ? ((const uint64_t *)tp)[2] : 0),
+        (void *)fb, (unsigned long long)desc[1]); }
     if (!fb) return desc[1];
     return ((uintptr_t)fb + desc[1]) - tp;
 }
