@@ -1039,6 +1039,14 @@ static void claves_fin(void) {
 int compat_pthread_setspecific(unsigned k, const void *v) { if (k >= MAXKEYS) return EINVAL; t_key_val[k] = (void *)v; return 0; }
 void *compat_pthread_getspecific(unsigned k) { return k < MAXKEYS ? t_key_val[k] : NULL; }
 
+/* Limpieza al terminar (como bionic): el recolector de C# da de baja asi a cada hilo de Mono (GC_start_routine). Eran funciones
+   vacias: el hilo seguia en la lista del GC y, al devolverse su pila, el GC leia memoria que ya no existe. */
+typedef struct Limpia { struct Limpia *antes; void (*fn)(void *); void *arg; } Limpia;
+static __thread Limpia *t_limpia;
+void compat___pthread_cleanup_push(Limpia *c, void (*fn)(void *), void *arg) { c->fn = fn; c->arg = arg; c->antes = t_limpia; t_limpia = c; }
+void compat___pthread_cleanup_pop(Limpia *c, int correr) { t_limpia = c->antes; if (correr) c->fn(c->arg); }
+static void limpias_fin(void) { while (t_limpia) { Limpia *c = t_limpia; t_limpia = c->antes; c->fn(c->arg); } }
+
 static RMutex g_once_mtx;
 int compat_pthread_once(int *o, void (*f)(void)) {
     rmutexLock(&g_once_mtx);
@@ -1164,17 +1172,22 @@ static void muerto(ThRec *r, int termino) {
     if (r->fin && r->detached && g_ndead < 256) g_dead[g_ndead++] = r;
     mutexUnlock(&g_dead_mtx);
 }
+/* si el GC de Mono todavia tiene al hilo en su tabla, no se puede devolver su pila */
+static int gc_lo_tiene(ThRec *r) {
+    extern void *gc_buscar_hilo(unsigned long); return gc_buscar_hilo((unsigned long)(uintptr_t)r) != NULL;
+}
 static void recoger_muertos(void) {
     mutexLock(&g_dead_mtx);
     for (int i = 0; i < g_ndead; ) {
         ThRec *r = g_dead[i];
         if (R_FAILED(waitSingleHandle(r->t.handle, 0))) { i++; continue; }   /* todavia saliendo */
+        if (gc_lo_tiene(r)) { i++; static int k; if (k++ < 4) plog("hilo %p termino pero el GC lo sigue revisando: se guarda su pila", (void *)r->fn); continue; }
         g_dead[i] = g_dead[--g_ndead];
         threadWaitForExit(&r->t); threadClose(&r->t); free(r);
     }
     mutexUnlock(&g_dead_mtx);
 }
-static void hilo_fin(ThRec *r) { claves_fin(); live_set(r, 0); muerto(r, 1); }
+static void hilo_fin(ThRec *r) { limpias_fin(); claves_fin(); live_set(r, 0); muerto(r, 1); }
 static void th_entry(void *p) {
     ThRec *r = p; t_self = r; compat_tls_setup();
     live_set(r, 1);
@@ -1273,6 +1286,10 @@ extern char __libnx_exception_entry[], g_fx_code_end[];
 typedef struct { void *next; unsigned long id; int sig, pad; uint64_t last_stop; uint64_t stack_ptr; } GcThread;   /* +0x10 sig, +0x18, +0x20 */
 _Static_assert(offsetof(GcThread, last_stop) == 0x18 && offsetof(GcThread, stack_ptr) == 0x20, "GC_Thread_Rep de libmain");
 unsigned g_gc_stops;
+void *gc_buscar_hilo(unsigned long th) {
+    static void *(*f)(unsigned long); if (!f) f = (void *(*)(unsigned long))so_find(&g_so, "GC_lookup_thread");
+    return f ? f(th) : NULL;
+}
 static Mutex g_stop_mtx;   /* la parada del GC y el medidor de hilos no deben pausar el mismo hilo a la vez */
 int compat_pthread_kill(unsigned long th, int sig) {
     ThRec *r = (ThRec *)(uintptr_t)th;
