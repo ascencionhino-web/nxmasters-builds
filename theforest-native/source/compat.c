@@ -336,6 +336,11 @@ int compat_stat(const char *p, void *out) {
 }
 
 /* dirent de bionic: ino u64, off i64, reclen u16, type u8, name[256] */
+/* access/lstat tambien tienen que traducir la ruta (/sdcard/... -> SD); si no, el juego cree que
+   TheForest.exe no existe aunque este. Se resuelven por stat, que ya traduce y funciona en la SD. */
+int compat_access(const char *p, int mode) { (void)mode; FIX(p); struct stat s; return stat(p, &s) ? -1 : 0; }
+int compat_lstat(const char *p, void *out) { return compat_stat(p, out); }
+
 void *compat_opendir(const char *p) { FIX(p); compat_wcache_flush_all(); return opendir(p); }
 static __thread uint8_t t_dent[280];
 void *compat_readdir(void *d) {
