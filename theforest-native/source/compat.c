@@ -379,27 +379,46 @@ static void mmap_readinto(void *dst, size_t len, int fd, long off) {
     if (done < len) memset((char *)dst + done, 0, len - done);
     lseek(fd, cur, SEEK_SET);
 }
+static void dump_regions_once(void) {
+    static int done = 0; if (done) return; done = 1;
+    struct { const char *nm; int id; } R[] = {
+        {"Alias", 2}, {"Heap", 4}, {"Aslr", 12}, {"Stack", 14},
+    };
+    for (unsigned i = 0; i < sizeof(R)/sizeof(R[0]); i++) {
+        u64 base = 0, size = 0;
+        svcGetInfo(&base, R[i].id,     CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&size, R[i].id + 1, CUR_PROCESS_HANDLE, 0);
+        plog("region %-5s base=0x%llx size=0x%llx fin=0x%llx", R[i].nm,
+             (unsigned long long)base, (unsigned long long)size,
+             (unsigned long long)(base + size));
+    }
+}
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     (void)prot;
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
 
-    /* El recompilador pide su ImageBase (0x140000000) como PISTA de direccion (sin MAP_FIXED)
-       y exige que mmap devuelva esa direccion EXACTA. Honramos cualquier pista de direccion
-       espejando memoria del heap ahi con svcMapMemory; si la Switch la rechaza, caemos al heap
-       normal y el log da el rc para pivotar. */
+    /* El recompilador pide su ImageBase (0x140000000) como PISTA de direccion y exige que mmap
+       devuelva esa direccion EXACTA. En Horizon, svcMapMemory no vale para direcciones arbitrarias
+       (InvalidMemoryRegion); la API correcta para pedir RAM en una direccion concreta es
+       svcMapPhysicalMemory, pero SOLO dentro de la region 'alias'. Volcamos las regiones al log
+       e intentamos svcMapPhysicalMemory; si la direccion no esta en alias, caemos al heap y el
+       log dice las regiones para pivotar. */
     if (a) {
-        void *src = memalign(0x1000, al);
-        if (src) {
-            Result rc = svcMapMemory(a, src, al);
-            if (R_SUCCEEDED(rc)) {
-                memset(a, 0, al);
-                if (fd >= 0 && !(fl & 0x20)) mmap_readinto(a, len, fd, off);   /* cargar archivo si lo hay */
-                plog("mmap pista 0x%llx (len 0x%zx) OK", (unsigned long long)(uintptr_t)a, al);
-                return a;
-            }
-            plog("mmap pista 0x%llx (len 0x%zx): svcMapMemory rc=0x%x -> heap", (unsigned long long)(uintptr_t)a, al, rc);
-            free(src);
+        dump_regions_once();
+        u64 ab = 0, as = 0;
+        svcGetInfo(&ab, 2, CUR_PROCESS_HANDLE, 0);   /* AliasRegionAddress */
+        svcGetInfo(&as, 3, CUR_PROCESS_HANDLE, 0);   /* AliasRegionSize */
+        uintptr_t want = (uintptr_t)a;
+        int en_alias = (want >= ab && want + al <= ab + as);
+        Result rc = en_alias ? svcMapPhysicalMemory(a, al) : 0xDC01;
+        if (en_alias && R_SUCCEEDED(rc)) {
+            memset(a, 0, al);
+            if (fd >= 0 && !(fl & 0x20)) mmap_readinto(a, len, fd, off);   /* cargar archivo si lo hay */
+            plog("mmap pista 0x%llx (len 0x%zx) OK (MapPhysical)", (unsigned long long)want, al);
+            return a;
         }
+        plog("mmap pista 0x%llx (len 0x%zx): en_alias=%d rc=0x%x -> heap",
+             (unsigned long long)want, al, en_alias, rc);
         /* cae al heap normal abajo */
     }
 
