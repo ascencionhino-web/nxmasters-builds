@@ -5,14 +5,16 @@ El juego es el mod de Android (`libmain.so`: traductor x86-64 -> ARM64 + Mono + 
 
 ## Archivos en la SD (`sdmc:/switch/theforest-native/`)
 `TheForest-NX-native.nro`, `libmain.so`, `libhp_dxvk_192.so`, `game/` (datos del juego), `user/` (partidas y configuracion).
+Obligatorio: `user/mono_bcl/*.dll` (librerias de Mono 4.5; en Android las saca el APK). Opcional: `user/C/Windows/Fonts/arial.ttf` y `arialbd.ttf`.
 El log queda en `log.txt`.
 
 ## Historial (lo mas nuevo arriba)
 
 | Fecha | Commit | Que salio en la prueba | Causa | Arreglo |
 |---|---|---|---|---|
-| 2027-01-01 | (este) | El GC de Mono tantea la memoria (`[segv 0]`) y sigue; `mono_threads_platform_register: failed to create handle` | `getrlimit` respondia 0 sin llenar el dato: Mono usaba basura | Rellenan su respuesta: getrlimit, uname, statfs, statvfs, getrusage, getresuid, clock_getres, gethostname, sched param, poll, select |
-| 2027-01-01 | (este) | Sin probar aun: visto en el codigo | getpwuid/popen/getprotobyname devolvian -1 como puntero; `process_vm_readv` no leia; ftruncate fallaba | NULL / implementados |
+| 2027-01-01 | (sin cambio de NRO) | Mono registra su hilo y carga librerias; `Runtime critical type System.RuntimeType not found` | Faltaba `user/mono_bcl/` en la SD: Mono uso el `mscorlib.dll` viejo del juego | Copiar `mono_bcl` de la carpeta `user` de Switchroot |
+| 2027-01-01 | 1d0abe2 | El GC de Mono tantea la memoria (`[segv 0]`) y sigue; `mono_threads_platform_register: failed to create handle` | `getrlimit` respondia 0 sin llenar el dato: Mono usaba basura | Rellenan su respuesta: getrlimit, uname, statfs, statvfs, getrusage, getresuid, clock_getres, gethostname, sched param, poll, select |
+| 2027-01-01 | 1d0abe2 | Sin probar aun: visto en el codigo | getpwuid/popen/getprotobyname devolvian -1 como puntero; `process_vm_readv` no leia; ftruncate fallaba | NULL / implementados |
 | 2027-01-01 | 430dd2f | Mas de 2000 funciones traducidas, lee `globalgamemanagers`, llega a `mono_jit_init_version`; `Mono requires /proc to be mounted` y exit(1) | No existe `/proc` | Archivos de mentira en `fs/proc` y `fs/dev` (`compat_proc_files`) |
 | 2027-01-01 | 430dd2f | Sin probar aun: visto en el codigo | El GC de Mono falla a proposito para tantear memoria y espera un SIGSEGV | `senales.c`: los fallos del juego se entregan a su manejador |
 | 2027-01-01 | f3ea1eb | El JIT ya ejecuta; tipo 256 en +0x967400, esr 0x6234fa61 | `mrs cntvct_el0`: Horizon bloquea el reloj virtual | Se cambia por `cntpct_el0` al cargar (5 lugares en libmain) |
