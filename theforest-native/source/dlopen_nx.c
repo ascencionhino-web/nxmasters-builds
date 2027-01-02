@@ -78,6 +78,7 @@ void *compat_dlsym(void *handle, const char *name) {
         if (g_libs[i].vulkan) return (void *)vk_bridge_gipa(NULL, name);   /* todo Vulkan por el puente */
         void *p = so_find(&g_libs[i].img, name);
         if (!p) { static int c; if (c++ < 40) plog("[dl] dlsym('%s') -> NO en %s", name, g_libs[i].name); }
+        { extern void *d3dtex_dlsym(const char *, void *, uint64_t); p = d3dtex_dlsym(name, p, g_libs[i].img.base); }
         return p;
     }
     return NULL;

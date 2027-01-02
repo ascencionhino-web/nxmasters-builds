@@ -214,6 +214,10 @@ static int load_so(void) {
     { uintptr_t jb = jit_mem_base(); static const uint32_t z[][2] = { { 0x36a000, 0x379000 }, { 0x492e00, 0x497000 }, { 0x4e2800, 0x4e2c00 }, { 0x4f4600, 0x4f4b00 } };
       int t = 0; for (int i = 0; jb && i < 4; i++) { int k = so_patch_writes(&g_so, jb, z[i][0], z[i][1]); if (k < 0) { plog("ERROR: no caben los desvios de escritura"); return -1; } t += k; }
       plog("escrituras de codigo directas: %d lugares", t); }
+    { extern char hle_hook[], hle_store[]; extern uint64_t g_hle_back, g_hle_back2;
+      g_hle_back = g_so.base + 0x4c26c4; g_hle_back2 = g_so.base + 0x4c2c94;
+      int a = so_patch_b(&g_so, 0x4c26c0, 0xA9BA7BFDu, (void *)hle_hook), b = so_patch_b(&g_so, 0x4c2c90, 0x52800054u, (void *)hle_store);
+      plog("llamadas a Windows sin candado: %s", a == 1 && b == 1 ? "listo" : "no coincide"); }
     { int k = so_patch_cache(&g_so); plog("refresco de codigo entre nucleos: %d lugares", k); if (k < 0) return -1; }
     { extern void linux_svc_entry(void); int k = so_patch_svc(&g_so, (void *)linux_svc_entry);
       plog("llamadas directas al sistema (svc) redirigidas: %d", k); if (k < 0) return -1; }
@@ -284,6 +288,7 @@ static void opciones(void) {
         "# hilos para compilar shaders, 1 a 6\nHP_DXVK_ASYNC_THREADS=4\n"
         "# limite de cuadros por segundo (0 = sin limite)\nHP_FPS_CAP=30\n"
         "# botones: letra (A es A) o posicion (como un control de Xbox)\nBOTONES=letra\n"
+        "# tamano de las texturas grandes: media, baja, completa (se cierra por falta de memoria)\nTEXTURAS=media\n"
         "# contador de FPS en pantalla (vacio = apagado)\nDXVK_HUD=fps\n";
     setenv("HP_DXVK_CHUNK_MB", "16", 1);   /* DXVK aparta memoria de la GPU en bloques: de 32 MB sobraba mucho */
     FILE *f = fopen(DIR_ "/opciones.txt", "r");
@@ -297,6 +302,7 @@ static void opciones(void) {
         *v++ = 0;
         if (!strcmp(l, "RESOLUCION")) { int w, h; if (sscanf(v, "%dx%d", &w, &h) == 2 && w >= 320 && w <= 1920 && h >= 180 && h <= 1080) { g_res_w = w; g_res_h = h; } }
         else if (!strcmp(l, "CAPTURAS")) { extern int g_capturas; g_capturas = !strcmp(v, "si"); }
+        else if (!strcmp(l, "TEXTURAS")) { extern int g_tex_modo; g_tex_modo = !strcmp(v, "completa") ? 0 : !strcmp(v, "baja") ? 2 : 1; }
         else if (!strcmp(l, "BOTONES")) { extern int g_botones_xbox; g_botones_xbox = !strcmp(v, "posicion"); }
         else if (*v) setenv(l, v, 1); else unsetenv(l);
         plog("opcion %s=%s", l, v);
@@ -354,7 +360,7 @@ int main(void) {
                 plog("estado: heap %u MB en uso de %llu MB del proceso, %u paradas del GC", (unsigned)((size_t)mi.uordblks >> 20), (unsigned long long)(tot >> 20), g_gc_stops);
                 vk_dx_report(); vk_cache_tick(); (void)usa;
                 { extern void compat_jitcache_tick(void); compat_jitcache_tick(); }
-                { extern void compat_cpu_report(void); compat_cpu_report(); }
+                { extern void compat_cpu_report(void), compat_mem_report(void), d3dtex_report(void); d3dtex_report(); compat_cpu_report(); if (vueltas % 7200 == 0) compat_mem_report(); }
             }
         }
     }
