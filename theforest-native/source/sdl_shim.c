@@ -57,7 +57,7 @@ static const u64 BT[15] = { HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, H
 static const u64 BP[4] = { HidNpadButton_B, HidNpadButton_A, HidNpadButton_Y, HidNpadButton_X };
 static int clamp16(int v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 static void leer_control(void) {
-    static PadState pad; static int listo; static uint8_t antes[15]; static int eje[6];
+    static PadState pad; static int listo; static uint8_t antes[15]; static int eje[6]; static u64 desde[15];
     if (!listo) { padInitializeDefault(&pad); hidInitializeTouchScreen(); Ev *e = ev_new(EV_ADDED); if (e) e->g.which = 1; listo = 1; plog("[sdl] control conectado"); }
     padUpdate(&pad);
     u64 h = padGetButtons(&pad);
@@ -65,8 +65,11 @@ static void leer_control(void) {
         u64 m = i < 4 && g_botones_xbox ? BP[i] : BT[i];
         uint8_t d = m && (h & m);
         if (d == antes[i]) continue;
+        /* el juego mira el control una vez por cuadro: un toque corto se alarga a 120 ms para que alcance a verlo */
+        u64 ya = armGetSystemTick();
+        if (!d && armTicksToNs(ya - desde[i]) < 120000000ull) continue;
         Ev *e = ev_new(d ? EV_DOWN : EV_UP); if (!e) return;
-        e->g.which = 1; e->g.code = (uint8_t)i; e->g.down = d; antes[i] = d;
+        e->g.which = 1; e->g.code = (uint8_t)i; e->g.down = d; antes[i] = d; if (d) desde[i] = ya;
         static int n; if (d && n++ < 6) plog("[sdl] boton %d", i);
     }
     HidAnalogStickState l = padGetStickPos(&pad, 0), r = padGetStickPos(&pad, 1);
@@ -91,6 +94,8 @@ static void leer_control(void) {
     e->f.touch = 1; e->f.finger = (uint64_t)id + 1; e->f.x = x; e->f.y = y; e->f.pressure = t ? 1.f : 0.f;
 }
 bool SDL_WaitEventTimeout(void *ev, int timeout) {
+    /* este hilo casi siempre duerme: pasa antes que los del juego para que el boton no espere turno */
+    static int alta; if (!alta) { alta = 1; svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C); }
     u64 fin = armGetSystemTick() + armNsToTicks((u64)(timeout > 0 ? timeout : 0) * 1000000ull);
     for (;;) {
         if (g_qr == g_qw) leer_control();

@@ -50,6 +50,9 @@ static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
     const char *r = out, *q = p;
+    /* C# le pega la carpeta actual a las rutas de Windows: ".../files/game/C:/Game/lang/version.txt" */
+    for (const char *k = p; (k = strchr(k, ':')); k++)
+        if (k - p >= 2 && (k[-1] | 32) == 'c' && (k[-2] == '/' || k[-2] == '\\') && (k[1] == '/' || k[1] == '\\')) { q = p = k - 1; break; }
     const char *m = strstr(p, "theforest/files");     /* .../ch.plum.theforest/files/<resto> */
     while (*q == '/') q++;
     if (m) snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1));
@@ -628,8 +631,13 @@ size_t compat_strftime(char *s, size_t n, const char *fmt, const BTm *b) {
     return strftime(s, n, fmt, &t);
 }
 typedef struct { long sec, nsec; } BTs;
+/* El juego guarda la hora en 32 bits (LoadSave.Awake: Convert.ToInt32): con la consola despues de enero de 2038 truena y la
+   partida nunca arranca (el reloj del usuario decia 2053). Se restan 28 anios las veces que haga falta: mismo calendario. */
+static long long hora_ok(long long s) { while (s >= 0x7fffffffll - 366ll * 86400) s -= 883612800ll; return s; }
+int compat_gettimeofday(struct timeval *tv, void *tz) { (void)tz; int r = gettimeofday(tv, NULL); if (!r && tv) tv->tv_sec = (time_t)hora_ok(tv->tv_sec); return r; }
+time_t compat_time(time_t *t) { time_t v = (time_t)hora_ok(time(NULL)); if (t) *t = v; return v; }
 static long long realtime_ns(void) {   /* con fraccion de segundo: con time() las esperas con tope fallaban hasta por 1 s */
-    struct timeval tv; gettimeofday(&tv, NULL);
+    struct timeval tv; compat_gettimeofday(&tv, NULL);
     return (long long)tv.tv_sec * 1000000000ll + (long long)tv.tv_usec * 1000;
 }
 int compat_clock_gettime(int id, BTs *ts) {

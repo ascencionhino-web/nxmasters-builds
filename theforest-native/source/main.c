@@ -210,6 +210,7 @@ static int load_so(void) {
     { int a = so_patch_word(&g_so, 0x9541c4, 0x52A02001u, 0x52A00401u), b = so_patch_word(&g_so, 0x9541f8, 0x52A02008u, 0x52A00408u);
       plog("pila x86 de 2 MB: %s", a == 1 && b == 1 ? "lista" : "no coincide"); }
     /* generadores de codigo de libmain: Mono arm64, su administrador de codigo y dlmalloc ejecutable, y el JIT x86 */
+    { extern time_t compat_time(time_t *); time_t a = time(NULL), b = compat_time(NULL); plog("reloj: consola %lld, juego %lld%s", (long long)a, (long long)b, a != b ? "  <- la fecha de la consola esta mal (despues de 2038)" : ""); }
     { uintptr_t jb = jit_mem_base(); static const uint32_t z[][2] = { { 0x36a000, 0x379000 }, { 0x492e00, 0x497000 }, { 0x4e2800, 0x4e2c00 }, { 0x4f4600, 0x4f4b00 } };
       int t = 0; for (int i = 0; jb && i < 4; i++) { int k = so_patch_writes(&g_so, jb, z[i][0], z[i][1]); if (k < 0) { plog("ERROR: no caben los desvios de escritura"); return -1; } t += k; }
       plog("escrituras de codigo directas: %d lugares", t); }
