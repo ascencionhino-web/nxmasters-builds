@@ -23,14 +23,17 @@
 /* ---------- rutas: el juego pide /sdcard/Android/data/ch.plum.theforest/files/{game,user}/... ----------
    Eso lo mandamos a sdmc:/switch/theforest-native/{game,user}/... (carpetas cortas en la SD). El resto
    de rutas absolutas (/tmp, /dev, ...) van a .../fs para no ensuciar. */
+void plog(const char *fmt, ...);
 static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
+    const char *r;
     const char *m = strstr(p, "theforest/files");     /* .../ch.plum.theforest/files/<resto> */
-    if (m) { snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1)); return out; }
-    if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); return out; }
-    snprintf(out, n, ROOT "/%s", p);
-    return out;
+    if (m) { snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1)); r = out; }
+    else if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); r = out; }
+    else { snprintf(out, n, ROOT "/%s", p); r = out; }
+    if (strstr(p, "TheForest") || strstr(p, ".exe")) plog("fixpath: '%s' -> '%s'", p, r);
+    return r;
 }
 #define FIX(p) char _fp[512]; p = fixpath(p, _fp, sizeof _fp)
 
@@ -357,11 +360,17 @@ void *compat_readdir(void *d) {
 /* ---------- memoria ---------- */
 int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; *out = p; return 0; }
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
-    (void)a; (void)prot; (void)off;
-    if (!(fl & 0x20) || fd != -1) { plog("mmap: solo anonimo (fl=0x%x fd=%d)", fl, fd); return (void *)-1; }
+    (void)a; (void)prot;
     void *p = memalign(0x1000, (len + 0xfff) & ~0xfffu);
     if (!p) return (void *)-1;
-    memset(p, 0, len);
+    if ((fl & 0x20) || fd < 0) { memset(p, 0, len); return p; }   /* anonimo: memoria en blanco */
+    /* respaldado por archivo (p.ej. el recompilador mapea TheForest.exe): reservar y leer su contenido */
+    long cur = lseek(fd, 0, SEEK_CUR);
+    lseek(fd, off, SEEK_SET);
+    size_t done = 0;
+    while (done < len) { ssize_t r = read(fd, (char *)p + done, len - done); if (r <= 0) break; done += (size_t)r; }
+    if (done < len) memset((char *)p + done, 0, len - done);   /* el resto en 0 */
+    lseek(fd, cur, SEEK_SET);
     return p;
 }
 
