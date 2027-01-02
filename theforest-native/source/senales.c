@@ -102,3 +102,16 @@ int fault_fix(FaultRegs *r) {
     r->x[30] = (uint64_t)(uintptr_t)sig_tramp; r->sp = at; r->pc = (uint64_t)(uintptr_t)sig_enter;
     return 1;
 }
+
+/* Lo llama excp.s. Si el fallo quedo resuelto, no se vuelve directo: ver fx_resume. */
+extern char fx_resume[];
+_Static_assert(sizeof(FaultRegs) == 800 && offsetof(FaultRegs, sp) == 248 && offsetof(FaultRegs, pc) == 256 && offsetof(FaultRegs, q) == 288, "fx_resume");
+int fault_entry(FaultRegs *r) {
+    if (!fault_fix(r)) return 0;
+    if (r->sp & 15) return 1;
+    uint64_t at = r->sp - sizeof(FaultRegs) - 16, *fin = (uint64_t *)(uintptr_t)(r->sp - 16);
+    fin[0] = r->x[0]; fin[1] = r->x[1];
+    memcpy((void *)(uintptr_t)at, r, sizeof *r);
+    r->x[0] = at; r->sp = at; r->pc = (uint64_t)(uintptr_t)fx_resume;   /* las banderas (pstate) las repone el kernel */
+    return 1;
+}

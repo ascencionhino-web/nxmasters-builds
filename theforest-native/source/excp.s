@@ -85,7 +85,7 @@ __libnx_exception_entry:
     add x3, x3, #:lo12:g_fx_top
     mov sp, x3
     mov x0, x2
-    bl fault_fix
+    bl fault_entry
     mov w22, w0
     mov sp, x21
     mov x2, x23
@@ -147,6 +147,49 @@ __libnx_exception_entry:
 .global g_fx_code_end
 g_fx_code_end:
 .size __libnx_exception_entry, .-__libnx_exception_entry
+
+/* Vuelta al programa con TODOS los registros. El kernel no conserva q0-q7 y q16-q31 si hay cambio de hilo dentro de
+   svcReturnFromException (para el es una llamada normal), y Mono lleva media direccion en d0 entre dos escrituras: salia
+   codigo con basura. Por eso la excepcion regresa aqui, ya en modo normal, con sp = x0 = copia de los registros en la pila
+   del hilo (fault_entry), y el salto final usa x18, que en Android esta reservado y libmain no usa. Sin tocar banderas. */
+.global fx_resume
+fx_resume:
+    add x1, x0, #288
+    ldp q0, q1, [x1, #0]
+    ldp q2, q3, [x1, #32]
+    ldp q4, q5, [x1, #64]
+    ldp q6, q7, [x1, #96]
+    ldp q8, q9, [x1, #128]
+    ldp q10, q11, [x1, #160]
+    ldp q12, q13, [x1, #192]
+    ldp q14, q15, [x1, #224]
+    ldp q16, q17, [x1, #256]
+    ldp q18, q19, [x1, #288]
+    ldp q20, q21, [x1, #320]
+    ldp q22, q23, [x1, #352]
+    ldp q24, q25, [x1, #384]
+    ldp q26, q27, [x1, #416]
+    ldp q28, q29, [x1, #448]
+    ldp q30, q31, [x1, #480]
+    ldp x2, x3, [x0, #16]
+    ldp x4, x5, [x0, #32]
+    ldp x6, x7, [x0, #48]
+    ldp x8, x9, [x0, #64]
+    ldp x10, x11, [x0, #80]
+    ldp x12, x13, [x0, #96]
+    ldp x14, x15, [x0, #112]
+    ldp x16, x17, [x0, #128]
+    ldr x19, [x0, #152]
+    ldp x20, x21, [x0, #160]
+    ldp x22, x23, [x0, #176]
+    ldp x24, x25, [x0, #192]
+    ldp x26, x27, [x0, #208]
+    ldp x28, x29, [x0, #224]
+    ldr x30, [x0, #240]
+    ldr x18, [x0, #256]             /* pc */
+    add sp, sp, #800
+    ldp x0, x1, [sp], #16
+    br x18
 
 /* Vuelta de un manejador de senal: una escritura a una direccion imposible entra otra vez por arriba y fault_fix
    repone todos los registros guardados (x0 = ucontext, que quedo en la pila). */
