@@ -1338,6 +1338,11 @@ void compat_cpu_report(void) {
         char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos, mmap %u MB, gc %u MB, gpu %u MB |", nh, (unsigned)(g_map_live >> 20), (unsigned)(g_gc_mem >> 20), (unsigned)(g_gpu_mem >> 20));
         for (int i = 0; i < 3 && top[i]; i++) { nombre(a, sizeof a, tf[i]); k += snprintf(b + k, sizeof b - (size_t)k, " %s %u%%", top[i] == &g_sdl_rec ? "PRINCIPAL" : a, (unsigned)(tv[i] * 100 / dt)); }
         plog("%s | lecturas %lu (a la SD %lu, %lu MB, %lu ms) | escrituras emuladas %u, codigo viejo %u", b, g_rd_calls, g_rd_sd, g_rd_bytes >> 20, g_rd_ns / 1000000, g_jit_stores, g_jit_viejo);
+        {   /* lugares que aun pasan por el emulador: cuando aparecen nuevos */
+            extern uint64_t g_emu_pc[48]; extern unsigned g_emu_n[48]; static int antes; int c = 0;
+            while (c < 48 && g_emu_pc[c]) c++;
+            if (c != antes) { antes = c; k = snprintf(b, sizeof b, "escrituras emuladas desde:"); for (int i = 0; i < c && k < (int)sizeof b - 40; i++) { nombre(a, sizeof a, g_emu_pc[i]); k += snprintf(b + k, sizeof b - (size_t)k, " %s(%u)", a, g_emu_n[i]); } plog("%s", b); }
+        }
         for (int q = 0; q < 2; q++) for (int i = 0; i < nm[q]; i += q ? 2 : 4) {
             Muestra *m = &ms[q * 20 + i]; k = snprintf(b, sizeof b, "   %s:", q ? "principal" : "gasta mas");
             for (int j = 0; j < m->n && k < (int)sizeof b - 50; j++) { nombre(a, sizeof a, m->v[j]); k += snprintf(b + k, sizeof b - (size_t)k, "%s%s", j ? " < " : " ", a); }

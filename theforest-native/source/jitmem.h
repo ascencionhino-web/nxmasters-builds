@@ -18,6 +18,7 @@ typedef struct {
     __uint128_t q[32];
 } FaultRegs;
 
+uintptr_t jit_mem_base(void);                    /* aparta las direcciones si falta; 0 = no se puede */
 void *jit_mem_alloc(size_t size);               /* paginas en cero; NULL si no hay */
 void jit_mem_sync(void *a, size_t size);        /* codigo nuevo visible para la CPU */
 /* Fallo por escribir en A: hace la escritura en B y avanza el pc. 1 = resuelto. */

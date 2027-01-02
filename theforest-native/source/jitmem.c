@@ -53,6 +53,14 @@ static int grow(size_t need) {
     return 1;
 }
 
+uintptr_t jit_mem_base(void) {
+    mutexLock(&g_mtx);
+    if (!g_state) g_state = span_init();
+    uintptr_t b = g_state > 0 ? g_jit_base : 0;
+    mutexUnlock(&g_mtx);
+    return b;
+}
+
 void *jit_mem_alloc(size_t size) {
     size = (size + 0xfff) & ~(size_t)0xfff;
     if (!size || size > JIT_SPAN) return NULL;

@@ -1,4 +1,5 @@
 #include "loader.h"
+#include "jitpatch.h"
 #include "elf64.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -169,7 +170,7 @@ int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void 
     if (!hi || !dyn) return fail(err, errn, "sin segmentos LOAD o sin DYNAMIC");
     so->span = (size_t)UP(hi, 0x1000);
     so->stub_off = so->span;
-    so->total = (size_t)UP(so->span + (uint64_t)SO_STUB_MAX * SO_STUB_SIZE, 0x1000);
+    so->total = (size_t)UP(so->span + (uint64_t)SO_STUB_MAX * SO_STUB_SIZE + (uint64_t)SO_WSTUB_MAX * 64, 0x1000);
     if (plat_image_alloc(&so->img, so->total, err, errn)) return -1;
     so->rw = (uint8_t *)so->img.rw; so->base = so->img.base;
     so->phdr = malloc((size_t)eh->e_phnum * sizeof(E64_Phdr));
@@ -278,6 +279,21 @@ int so_patch_svc(SoImage *so, void *entry) {
             *w = 0x14000000u | ((uint32_t)(to >> 2) & 0x3FFFFFFu);      /* b trampolin */
             n++;
         }
+    }
+    return n;
+}
+
+int so_patch_writes(SoImage *so, uint64_t jitbase, uint64_t desde, uint64_t hasta) {
+    int n = 0;
+    if (so->active || !so->rw || hasta > so->span) return -1;
+    for (uint64_t off = desde; off < hasta; off += 4) {
+        uint32_t *w = (uint32_t *)(so->rw + off), c[16];
+        if (so->nwstub >= SO_WSTUB_MAX) return -1;
+        uint64_t toff = so->stub_off + (uint64_t)SO_STUB_MAX * SO_STUB_SIZE + (uint64_t)so->nwstub * 64;
+        if (!jit_store_stub(*w, jitbase, c, (int64_t)(off + 4) - (int64_t)toff)) continue;
+        memcpy(so->rw + toff, c, sizeof c);
+        *w = 0x14000000u | ((uint32_t)(((int64_t)toff - (int64_t)off) >> 2) & 0x3FFFFFFu);
+        so->nwstub++; n++;
     }
     return n;
 }

@@ -6,6 +6,7 @@
 
 #define SO_STUB_MAX 1024     /* imports sin implementar + funciones JNI falsas */
 #define SO_STUB_SIZE 32
+#define SO_WSTUB_MAX 2400    /* desvios de escritura de codigo (jitpatch.c), 64 bytes cada uno */
 
 typedef void *(*SoResolver)(const char *name);   /* devuelve la direccion del import, o NULL si no existe */
 
@@ -20,7 +21,7 @@ typedef struct {
     uint64_t init_array, fini_array;
     size_t init_n, fini_n;
     void *trap;              /* funcion a la que saltan los stubs: void trap(uint64_t indice) */
-    int nstub;
+    int nstub, nwstub;
     char *stub_name[SO_STUB_MAX];
     SoResolver res;
     uint64_t *symval;        /* valor ya resuelto de cada simbolo */
@@ -45,6 +46,7 @@ int so_activate(SoImage *so, char *err, size_t errn);
    un trampolin que llama entry() con x8 = numero de syscall. Devuelve cuantos cambio, o -1 si no caben. */
 int so_patch_svc(SoImage *so, void *entry);
 int so_patch_cache(SoImage *so);
+int so_patch_writes(SoImage *so, uint64_t jitbase, uint64_t desde, uint64_t hasta);   /* escrituras de codigo sin excepcion */
 int so_patch_b(SoImage *so, uint64_t off, uint32_t expect, void *entry);
 int so_patch_bl(SoImage *so, uint64_t off, uint32_t expect, void *entry);
 int so_patch_word(SoImage *so, uint64_t off, uint32_t expect, uint32_t val);   /* 1 = parcheado, 0 = no coincide */

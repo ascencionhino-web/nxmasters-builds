@@ -74,8 +74,13 @@ void sig_enter(int sig, void *info, BUcontext *u) {
     if ((uintptr_t)h > 1) h(sig, info, u);
 }
 volatile unsigned g_jit_stores, g_jit_viejo;
+/* de donde salen las escrituras que todavia se emulan (las excepciones van de una en una: no hace falta candado) */
+uint64_t g_emu_pc[48]; unsigned g_emu_n[48];
+static void anotar(uint64_t pc) {
+    for (int i = 0; i < 48; i++) { if (!g_emu_pc[i]) g_emu_pc[i] = pc; if (g_emu_pc[i] == pc) { g_emu_n[i]++; return; } }
+}
 int fault_fix(FaultRegs *r) {
-    uint32_t ec = r->esr >> 26;
+    uint32_t ec = r->esr >> 26; uint64_t pc0 = r->pc;
     if (ec == 0) {                                  /* instruccion invalida en codigo traducido: puede ser una copia vieja en la cache de este nucleo */
         static uint64_t ult; static int veces;
         if (!JIT_IN(r->pc)) return 0;
@@ -90,7 +95,7 @@ int fault_fix(FaultRegs *r) {
         g_jit_viejo++;
         return 1;
     }
-    if (ec == 0x24 && (r->esr & 0x40) && JIT_IN(r->far) && jit_emulate_store(r)) { g_jit_stores++; return 1; }
+    if (ec == 0x24 && (r->esr & 0x40) && JIT_IN(r->far) && jit_emulate_store(r)) { g_jit_stores++; anotar(pc0); return 1; }
     if (r->far == SIGRET_FAR && r->pc == (uint64_t)(uintptr_t)sig_tramp_trap) {
         const BUcontext *u = (const BUcontext *)(uintptr_t)r->x[0];
         memcpy(r->x, u->regs, sizeof u->regs);
