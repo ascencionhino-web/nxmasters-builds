@@ -558,6 +558,9 @@ static uint64_t g_main_tls[16];
    TLSDESC la usa para el camino rapido. */
 #define TLS_MAGIC 0x54465f544c53ULL   /* "TF_TLS" */
 
+extern uint64_t g_tls_vaddr; extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
+extern uint64_t g_game_base;
+
 /* Arma un bloque TLS del modulo: ranuras bionic + copia de .tdata en +tls_boff. Devuelve el
    puntero-de-hilo (tp); el TLS del modulo queda en tp + g_tls_boff. NULL si no hay memoria. */
 static uint8_t *tls_make_block(void) {
