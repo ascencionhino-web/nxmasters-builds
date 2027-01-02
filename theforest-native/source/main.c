@@ -296,6 +296,7 @@ static void opciones(void) {
         if (l[0] == '#' || !v) continue;
         *v++ = 0;
         if (!strcmp(l, "RESOLUCION")) { int w, h; if (sscanf(v, "%dx%d", &w, &h) == 2 && w >= 320 && w <= 1920 && h >= 180 && h <= 1080) { g_res_w = w; g_res_h = h; } }
+        else if (!strcmp(l, "CAPTURAS")) { extern int g_capturas; g_capturas = !strcmp(v, "si"); }
         else if (!strcmp(l, "BOTONES")) { extern int g_botones_xbox; g_botones_xbox = !strcmp(v, "posicion"); }
         else if (*v) setenv(l, v, 1); else unsetenv(l);
         plog("opcion %s=%s", l, v);

@@ -1017,6 +1017,7 @@ static void my_vkCmdSetViewport(void *c, uint32_t first, uint32_t n, const float
 }
 
 /* buffer propio (memoria visible y coherente) donde la GPU copia las imagenes */
+int g_capturas;   /* opciones.txt CAPTURAS=si: fotos de la pantalla a la SD; la primera aparta 56 MB que ya no se devuelven */
 #define CAP_SZ (56u << 20)
 static uint64_t g_cap_buf, g_cap_mem; static uint8_t *g_cap_ptr; static int g_cap_fail;
 static int cap_init(void) {
@@ -1548,9 +1549,9 @@ static int32_t dx_vkQueuePresentKHR(void *q, const void *info) {
     int32_t (*f)(void *, const void *) = (void *)real_c("vkQueuePresentKHR");
     unsigned k = ++g_stat_frames;
     if (k == 1) plog("vk: PRIMER CUADRO a la pantalla");
-    if (k == 60) present_capture(q, info, "captura_60");      /* fotos para saber que se ve sin depender de una foto a mano */
-    if (k == 1200) present_capture(q, info, "captura_1200");
-    if (k == 1260) present_capture(q, info, "captura_1260");   /* 2 s despues: se ve si el fondo se mueve */
+    if (g_capturas && k == 60) present_capture(q, info, "captura_60");      /* fotos para saber que se ve sin depender de una foto a mano */
+    if (g_capturas && k == 1200) present_capture(q, info, "captura_1200");
+    if (g_capturas && k == 1260) present_capture(q, info, "captura_1260");   /* 2 s despues: se ve si el fondo se mueve */
     rmutexLock(&g_gpu_lock);
     int32_t r = f(q, info);
     rmutexUnlock(&g_gpu_lock);
