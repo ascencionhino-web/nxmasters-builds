@@ -322,19 +322,30 @@ long compat_pread64(int fd, void *buf, size_t n, long off) {
     return r;
 }
 
-/* struct stat de bionic arm64 (128 bytes) */
+/* struct stat de bionic arm64 (128 bytes): el tamano va en el offset 48 */
+static void fill_bionic_stat(void *out, const struct stat *s) {
+    uint8_t *o = out; memset(o, 0, 128);
+    uint32_t mode = (uint32_t)(S_ISDIR(s->st_mode) ? 040755 : 0100644);
+    uint32_t one = 1; int32_t bs = 4096;
+    int64_t size = s->st_size, blocks = (s->st_size + 511) / 512, t = (int64_t)s->st_mtime;
+    memcpy(o + 16, &mode, 4); memcpy(o + 20, &one, 4);
+    memcpy(o + 48, &size, 8); memcpy(o + 56, &bs, 4); memcpy(o + 64, &blocks, 8);
+    memcpy(o + 72, &t, 8); memcpy(o + 88, &t, 8); memcpy(o + 104, &t, 8);
+}
 int compat_stat(const char *p, void *out) {
     FIX(p);
     if (is_save_path(p)) w_flush_path(p);
     struct stat s;
     if (stat(p, &s)) return -1;
-    uint8_t *o = out; memset(o, 0, 128);
-    uint32_t mode = (uint32_t)(S_ISDIR(s.st_mode) ? 040755 : 0100644);
-    uint32_t one = 1; int32_t bs = 4096;
-    int64_t size = s.st_size, blocks = (s.st_size + 511) / 512, t = (int64_t)s.st_mtime;
-    memcpy(o + 16, &mode, 4); memcpy(o + 20, &one, 4);
-    memcpy(o + 48, &size, 8); memcpy(o + 56, &bs, 4); memcpy(o + 64, &blocks, 8);
-    memcpy(o + 72, &t, 8); memcpy(o + 88, &t, 8); memcpy(o + 104, &t, 8);
+    fill_bionic_stat(out, &s);
+    return 0;
+}
+/* fstat TAMBIEN debe llenar el formato bionic; si no, el juego lee el tamano del .exe en el offset
+   equivocado -> cree que mide basura -> 'not a PE32+ image'. */
+int compat_fstat(int fd, void *out) {
+    struct stat s;
+    if (fstat(fd, &s)) return -1;
+    fill_bionic_stat(out, &s);
     return 0;
 }
 
