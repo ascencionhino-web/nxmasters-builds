@@ -12,7 +12,8 @@ El log queda en `log.txt`.
 
 | Fecha | Commit | Que salio en la prueba | Causa | Arreglo |
 |---|---|---|---|---|
-| 2027-01-01 | (este) | 7731e3b **paso la parte trabada**: audio de Windows a los 49 s, codigo C# del juego cargado (`Completed reload`), cargando datos. Se cerro a los 95 s: `DynamicHeapAllocator out of memory` (2865 de 3189 MB) | Memoria perezosa de Android que aqui se aparta completa: pila de 512 MB + 64 MB por hilo + 16 MB de pila x86 por hilo; `munmap` y los hilos terminados no devolvian nada | Pilas de 32/4/2 MB, `mapa.c` (munmap y madvise de verdad; probado con 6 hilos), se recogen los hilos terminados |
+| 2027-01-02 | (este) | 0f74417 **PRIMERA IMAGEN: logo de Endnight a 30 FPS** (cuadro 60, 610 pipelines, sin errores de la GPU). Cargando el menu (`PlayerPreferences.Load`) el GC de Mono pidio 1 GB en 5 s, de 8 en 8 MB, y se acabo la RAM (abort) | Sus bloques salian del mismo heap que malloc: los punteros del juego caian entre ellos y el recolector los marcaba prohibidos (`GC_is_black_listed`, tabla de 256 MB); `GC_alloc_large` repite `GC_collect_or_expand` mientras falle | Zona propia y seguida de direcciones para el GC (`gc_nuevo` en `mapa.c`) |
+| 2027-01-01 | 0f74417 | 7731e3b **paso la parte trabada**: audio de Windows a los 49 s, codigo C# del juego cargado (`Completed reload`), cargando datos. Se cerro a los 95 s: `DynamicHeapAllocator out of memory` (2865 de 3189 MB) | Memoria perezosa de Android que aqui se aparta completa: pila de 512 MB + 64 MB por hilo + 16 MB de pila x86 por hilo; `munmap` y los hilos terminados no devolvian nada | Pilas de 32/4/2 MB, `mapa.c` (munmap y madvise de verdad; probado con 6 hilos), se recogen los hilos terminados |
 | 2027-01-01 | 7731e3b | 947dd91 paso lo de Vulkan (80 pipelines, sin errores de la GPU) pero **pantalla negra 6 min**: un nucleo al 100 %, los demas en 0. En Switchroot esa parte dura 31 s | Hilos clavados a un nucleo con prioridad 0x2C: el kernel no reparte el tiempo entre ellos y uno ocupado deja sin correr a los otros (causa probable; el medidor lo confirma) | Prioridad 0x3B (turno de 10 ms) y permiso para los 4 nucleos |
 | 2027-01-01 | 7731e3b | (mismo log) | `pread` sin candado: dos hilos en el mismo archivo podian leer datos de otro lugar; cada lectura chica iba a la SD | `lector.c`: candado por archivo y buffer de 64 KB (probado: 6 hilos, 240 mil lecturas bien) |
 | 2027-01-01 | 7731e3b | (ajuste) | Cada linea del log costaba unos 70 ms en la SD; opciones distintas a las de Switchroot | Log en memoria, a la SD cada 0.5 s y con tiempo; `opciones.txt` con lo de Switchroot (540p, shaders sincronos, 4 hilos, 30 FPS) |
@@ -52,7 +53,7 @@ DXVK 1.9.2, mediana 29 FPS (tope de 30), hasta 1.7 GB de RAM y 76 hilos. Orden a
 
 ## Pendiente
 - `memfd_create` (arena de memoria grande del mod): no existe, el mod sigue sin ella.
-- `munmap` no libera nada: vigilar la RAM.
+- RAM: 2.1 GB al entrar al menu; el medidor dice cuanto es mmap, GC y GPU.
 - Cache del JIT: la de Switchroot (`user/jit_cache/tfjit-v2-aarch64-b5c14ce346bb1983.bin`) es de la misma version; probarla cuando arranque.
 - Rendimiento: `g_gpu_lock` hace esperar los envios mientras se compila un pipeline (heredado de Payback).
 - Sonido: `sdl_shim.c` es mudo y FMOD no encuentra la salida (sigue sin sonido).

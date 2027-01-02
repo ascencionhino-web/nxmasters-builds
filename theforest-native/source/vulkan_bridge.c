@@ -1556,6 +1556,30 @@ static int32_t dx_vkQueuePresentKHR(void *q, const void *info) {
     if (r != 0) { static int n; if (n++ < 5) plog("vk: vkQueuePresentKHR -> %d", r); }
     return r;
 }
+/* cuanta memoria de la GPU tiene DXVK (sale de la misma RAM) */
+volatile size_t g_gpu_mem;
+#define NMEM 8192
+static struct { uint64_t h; size_t n; } g_mems[NMEM]; static Mutex g_mems_mtx;
+static int32_t dx_vkAllocateMemory(void *dev, const void *info, const void *alloc, uint64_t *out) {
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkAllocateMemory");
+    size_t n = *(const uint64_t *)((const char *)info + 16);
+    int32_t r = f(dev, info, alloc, out);
+    if (r != 0) { static int k; if (k++ < 10) plog("vk: vkAllocateMemory de %zu KB -> %d (DXVK ya tiene %zu MB)", n >> 10, r, g_gpu_mem >> 20); return r; }
+    mutexLock(&g_mems_mtx);
+    for (int i = 0; i < NMEM; i++) if (!g_mems[i].h) { g_mems[i].h = *out; g_mems[i].n = n; g_gpu_mem += n; break; }
+    mutexUnlock(&g_mems_mtx);
+    return r;
+}
+static void dx_vkFreeMemory(void *dev, uint64_t mem, const void *alloc) {
+    void (*f)(void *, uint64_t, const void *) = (void *)real_c("vkFreeMemory");
+    if (mem) {
+        mutexLock(&g_mems_mtx);
+        for (int i = 0; i < NMEM; i++) if (g_mems[i].h == mem) { g_gpu_mem -= g_mems[i].n; g_mems[i].h = 0; break; }
+        mutexUnlock(&g_mems_mtx);
+    }
+    f(dev, mem, alloc);
+}
+
 static void *override_dx(const char *n) {
     static const struct { const char *n; void *f; } o[] = {
         { "vkCreateInstance", my_vkCreateInstance }, { "vkDestroyInstance", my_vkDestroyInstance },
@@ -1565,7 +1589,7 @@ static void *override_dx(const char *n) {
         { "vkCreateGraphicsPipelines", my_vkCreateGraphicsPipelines }, { "vkCreateComputePipelines", my_vkCreateComputePipelines },
         { "vkCreatePipelineCache", my_vkCreatePipelineCache }, { "vkCmdBindPipeline", my_vkCmdBindPipeline },
         { "vkQueueSubmit", dx_vkQueueSubmit }, { "vkQueueWaitIdle", my_vkQueueWaitIdle }, { "vkDeviceWaitIdle", dx_vkDeviceWaitIdle },
-        { "vkQueuePresentKHR", dx_vkQueuePresentKHR },
+        { "vkQueuePresentKHR", dx_vkQueuePresentKHR }, { "vkAllocateMemory", dx_vkAllocateMemory }, { "vkFreeMemory", dx_vkFreeMemory },
     };
     for (unsigned i = 0; i < sizeof o / sizeof o[0]; i++) if (!strcmp(n, o[i].n)) return o[i].f;
     return NULL;

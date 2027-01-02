@@ -407,7 +407,8 @@ static void dump_regions_once(void) {
              (unsigned long long)(base + size));
     }
 }
-void *mapa_nuevo(size_t n); int mapa_dentro(const void *a, size_t n), mapa_soltar(void *a, size_t n); extern size_t g_map_live;   /* mapa.c */
+void *mapa_nuevo(size_t n); int mapa_dentro(const void *a, size_t n), mapa_soltar(void *a, size_t n); extern size_t g_map_live, g_gc_mem;   /* mapa.c */
+void *gc_nuevo(size_t n); int gc_dentro(const void *a, size_t n);
 int compat_munmap(void *a, size_t n) { return mapa_soltar(a, n); }
 /* MADV_DONTNEED: quien lo pide espera leer ceros despues (VirtualFree MEM_DECOMMIT) */
 int compat_madvise(void *a, size_t n, int adv) { if (adv == 4 && mapa_dentro(a, n)) memset(a, 0, n); return 0; }
@@ -467,10 +468,14 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
         /* cae al heap normal abajo */
     }
 
-    if ((fl & 0x10) && a && mapa_dentro(a, al)) {   /* MAP_FIXED sobre memoria que ya es suya: se queda ahi, en blanco */
+    if ((fl & 0x10) && a && (mapa_dentro(a, al) || gc_dentro(a, al))) {   /* MAP_FIXED sobre memoria que ya es suya: se queda ahi, en blanco */
         memset(a, 0, al);
         if (!(fl & 0x20) && fd >= 0) mmap_readinto(a, len, fd, off);
         return a;
+    }
+    if (fd < 0 && (uintptr_t)__builtin_return_address(0) - g_game_base == 0x477e4c) {   /* GC_unix_get_mem de libmain */
+        void *g = gc_nuevo(al);
+        if (g) return g;
     }
     if (al >= (8u << 20)) { static int ng; if (ng++ < 40) plog("mmap grande: %zu MB (llama +0x%llx)", al >> 20, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); }
     void *p = mapa_nuevo(al);
@@ -492,7 +497,7 @@ int compat_mprotect(void *addr, size_t len, int prot) {
         return 0;
     }
     int code = in_code_region(a, al);
-    plog("mprotect 0x%llx len 0x%zx prot=%d%s%s%s code=%d", (unsigned long long)(uintptr_t)addr, len, prot,
+    static int nmp; if (code || nmp++ < 12) plog("mprotect 0x%llx len 0x%zx prot=%d%s%s%s code=%d", (unsigned long long)(uintptr_t)addr, len, prot,
          (prot & 1) ? " R" : "", (prot & 2) ? " W" : "", (prot & 4) ? " X" : "", code);
     if (code) {
         Handle proc = envGetOwnProcessHandle();
@@ -1194,6 +1199,7 @@ static int muestra(ThRec *r, Muestra *m) {
     mutexUnlock(&g_stop_mtx);
     return ok;
 }
+extern volatile size_t g_gpu_mem;   /* vulkan_bridge.c */
 void compat_cpu_report(void) {
     static struct { ThRec *r; u64 fn, t; } prev[MAXLIVE + 1], cur[MAXLIVE + 1];
     static Muestra ms[24]; static u64 lt; static int vez;
@@ -1218,7 +1224,7 @@ void compat_cpu_report(void) {
     mutexUnlock(&g_live_mtx);
     u64 dt = now - lt; memset(prev, 0, sizeof prev); memcpy(prev, cur, sizeof cur[0] * (size_t)nc);
     if (lt) {
-        char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos, mmap %u MB |", nh, (unsigned)(g_map_live >> 20));
+        char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos, mmap %u MB, gc %u MB, gpu %u MB |", nh, (unsigned)(g_map_live >> 20), (unsigned)(g_gc_mem >> 20), (unsigned)(g_gpu_mem >> 20));
         for (int i = 0; i < 3 && top[i]; i++) { nombre(a, sizeof a, tf[i]); k += snprintf(b + k, sizeof b - (size_t)k, " %s %u%%", top[i] == &g_sdl_rec ? "PRINCIPAL" : a, (unsigned)(tv[i] * 100 / dt)); }
         plog("%s | lecturas %lu (a la SD %lu, %lu MB, %lu ms) | escrituras emuladas %u", b, g_rd_calls, g_rd_sd, g_rd_bytes >> 20, g_rd_ns / 1000000, g_jit_stores);
         for (int q = 0; q < 2; q++) for (int i = 0; i < nm[q]; i += q ? 2 : 4) {
