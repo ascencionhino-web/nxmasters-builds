@@ -379,6 +379,17 @@ static void mmap_readinto(void *dst, size_t len, int fd, long off) {
     if (done < len) memset((char *)dst + done, 0, len - done);
     lseek(fd, cur, SEEK_SET);
 }
+/* Tramos mapeados como memoria de codigo (el PE en 0x140000000 y demas). compat_mprotect
+   solo cambia permisos dentro de estos; fuera, finge exito como en Android. */
+#define MAXCODE 16
+static struct { uintptr_t base; size_t size; } g_code[MAXCODE];
+static int g_ncode = 0;
+static int in_code_region(uintptr_t a, size_t n) {
+    for (int i = 0; i < g_ncode; i++)
+        if (a >= g_code[i].base && a + n <= g_code[i].base + g_code[i].size) return 1;
+    return 0;
+}
+
 static void dump_regions_once(void) {
     static int done = 0; if (done) return; done = 1;
     struct { const char *nm; int id; } R[] = {
@@ -405,20 +416,41 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
        log dice las regiones para pivotar. */
     if (a) {
         dump_regions_once();
-        u64 ab = 0, as = 0;
-        svcGetInfo(&ab, 2, CUR_PROCESS_HANDLE, 0);   /* AliasRegionAddress */
-        svcGetInfo(&as, 3, CUR_PROCESS_HANDLE, 0);   /* AliasRegionSize */
+        u64 aslr_b = 0, aslr_s = 0;
+        svcGetInfo(&aslr_b, 12, CUR_PROCESS_HANDLE, 0);   /* AslrRegionAddress */
+        svcGetInfo(&aslr_s, 13, CUR_PROCESS_HANDLE, 0);   /* AslrRegionSize */
         uintptr_t want = (uintptr_t)a;
-        int en_alias = (want >= ab && want + al <= ab + as);
-        Result rc = en_alias ? svcMapPhysicalMemory(a, al) : 0xDC01;
-        if (en_alias && R_SUCCEEDED(rc)) {
-            memset(a, 0, al);
-            if (fd >= 0 && !(fl & 0x20)) mmap_readinto(a, len, fd, off);   /* cargar archivo si lo hay */
-            plog("mmap pista 0x%llx (len 0x%zx) OK (MapPhysical)", (unsigned long long)want, al);
-            return a;
+        if (want >= aslr_b && want + al <= aslr_b + aslr_s) {
+            /* 0x140000000 cae en la region ASLR: lo mapeamos como MEMORIA DE CODIGO en esa
+               direccion exacta (igual que el loader carga libmain), puesto RW para que el mod
+               copie el PE; luego compat_mprotect lo pasa a RX por tramos. Resuelve la direccion
+               fija Y el W^X de Horizon a la vez. */
+            void *rw = memalign(0x1000, al);
+            if (rw) {
+                memset(rw, 0, al);
+                Handle proc = envGetOwnProcessHandle();
+                Result rc = svcMapProcessCodeMemory(proc, (u64)want, (u64)(uintptr_t)rw, al);
+                if (R_SUCCEEDED(rc)) {
+                    rc = svcSetProcessMemoryPermission(proc, (u64)want, al, Perm_Rw);
+                    if (R_SUCCEEDED(rc)) {
+                        virtmemLock(); virtmemAddReservation((void *)want, al); virtmemUnlock();
+                        if (g_ncode < MAXCODE) { g_code[g_ncode].base = want; g_code[g_ncode].size = al; g_ncode++; }
+                        if (fd >= 0 && !(fl & 0x20)) mmap_readinto((void *)want, len, fd, off);
+                        plog("mmap pista 0x%llx (len 0x%zx) OK (CodeMemory RW)", (unsigned long long)want, al);
+                        return (void *)want;
+                    }
+                    plog("mmap pista 0x%llx: setperm Rw rc=0x%x -> heap", (unsigned long long)want, rc);
+                    svcUnmapProcessCodeMemory(proc, (u64)want, (u64)(uintptr_t)rw, al);
+                } else {
+                    plog("mmap pista 0x%llx (len 0x%zx): MapProcessCodeMemory rc=0x%x -> heap",
+                         (unsigned long long)want, al, rc);
+                }
+                free(rw);
+            }
+        } else {
+            plog("mmap pista 0x%llx (len 0x%zx): fuera de ASLR (0x%llx-0x%llx) -> heap",
+                 (unsigned long long)want, al, (unsigned long long)aslr_b, (unsigned long long)(aslr_b + aslr_s));
         }
-        plog("mmap pista 0x%llx (len 0x%zx): en_alias=%d rc=0x%x -> heap",
-             (unsigned long long)want, al, en_alias, rc);
         /* cae al heap normal abajo */
     }
 
@@ -434,12 +466,18 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
    (probablemente no permitido en memoria normal -> confirma que hace falta memoria de codigo/JIT).
    Devolvemos 0 (exito) para que el mod avance lo mas posible y el log muestre hasta donde llega. */
 int compat_mprotect(void *addr, size_t len, int prot) {
-    size_t al = (len + 0xfff) & ~(size_t)0xfff;
-    plog("mprotect 0x%llx len 0x%zx prot=%d%s%s%s", (unsigned long long)(uintptr_t)addr, len, prot,
-         (prot & 1) ? " R" : "", (prot & 2) ? " W" : "", (prot & 4) ? " X" : "");
-    if (prot & 4) {   /* PROT_EXEC */
-        Result rc = svcSetMemoryPermission(addr, al, Perm_Rx);
-        plog("  -> svcSetMemoryPermission Rx rc=0x%x", rc);
+    uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xfff;
+    size_t al = (((uintptr_t)addr + len + 0xfff) & ~(uintptr_t)0xfff) - a;
+    int code = in_code_region(a, al);
+    plog("mprotect 0x%llx len 0x%zx prot=%d%s%s%s code=%d", (unsigned long long)(uintptr_t)addr, len, prot,
+         (prot & 1) ? " R" : "", (prot & 2) ? " W" : "", (prot & 4) ? " X" : "", code);
+    if (code) {
+        Handle proc = envGetOwnProcessHandle();
+        u32 perm = (prot & 4) ? Perm_Rx : (prot & 2) ? Perm_Rw : (prot & 1) ? Perm_R : Perm_None;
+        if (prot & 4) armDCacheFlush((void *)a, al);               /* que lo escrito llegue a RAM */
+        Result rc = svcSetProcessMemoryPermission(proc, a, al, perm);
+        if (R_FAILED(rc)) plog("  setperm perm=%u rc=0x%x", perm, rc);
+        else if (prot & 4) armICacheInvalidate((void *)a, al);     /* que la CPU lea codigo fresco */
     }
     return 0;
 }
