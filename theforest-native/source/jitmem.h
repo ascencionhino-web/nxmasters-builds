@@ -14,6 +14,7 @@ typedef struct {
     uint64_t sp, pc;
     uint64_t far;
     uint32_t esr, error_desc;
+    uint32_t pstate, pad;
     __uint128_t q[32];
 } FaultRegs;
 
@@ -21,3 +22,5 @@ void *jit_mem_alloc(size_t size);               /* paginas en cero; NULL si no h
 void jit_mem_sync(void *a, size_t size);        /* codigo nuevo visible para la CPU */
 /* Fallo por escribir en A: hace la escritura en B y avanza el pc. 1 = resuelto. */
 int jit_emulate_store(FaultRegs *r);
+/* Lo que llama excp.s: escritura del JIT, vuelta de una senal o SIGSEGV para el juego. 0 = error de verdad. */
+int fault_fix(FaultRegs *r);

@@ -288,6 +288,7 @@ int main(void) {
     fwd_revisar();
     int ok = load_so() == 0;
     if (ok) compat_tls_setup();   /* rehacer el TLS del hilo principal ya con el bloque del modulo */
+    if (ok) { extern void compat_proc_files(void); compat_proc_files(); }   /* /proc y /dev/urandom de mentira */
     if (ok) { extern void compat_tls_prealloc(void); compat_tls_prealloc(); }   /* bloque TLS de respaldo para hilos ajenos (NVK) */
     plog(ok ? "\nA = arrancar el juego | + = salir" : "\nNo se pudo cargar. + = salir");
     while (appletMainLoop()) {

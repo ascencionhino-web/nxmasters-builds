@@ -1062,3 +1062,29 @@ int compat_pthread_kill(unsigned long th, int sig) {
 }
 int compat_pthread_equal(unsigned long a, unsigned long b) { return a == b; }
 int compat_pthread_setname_np(unsigned long t, const char *n) { (void)t; (void)n; return 0; }
+
+/* Mono exige que exista /proc ("Mono requires /proc to be mounted") y lee algunas cosas de ahi. fixpath manda esas rutas
+   a ROOT/proc y ROOT/dev: se dejan archivos normales con datos validos. */
+static void put_file(const char *rel, const void *d, size_t n) {
+    char p[256]; snprintf(p, sizeof p, ROOT "%s", rel);
+    mkdir_parents(p);
+    FILE *f = fopen(p, "wb");
+    if (!f) { plog("no pude crear %s", p); return; }
+    fwrite(d, 1, n, f); fclose(f);
+}
+void compat_proc_files(void) {
+    char b[1024]; int n;
+    n = snprintf(b, sizeof b, "%llx-%llx r-xp 00000000 00:00 1 /data/app/libmain.so\n", (unsigned long long)g_so.base, (unsigned long long)(g_so.base + g_so.span));
+    put_file("/proc/self/maps", b, (size_t)n);
+    n = snprintf(b, sizeof b, "1 (theforest) R 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    put_file("/proc/self/stat", b, (size_t)n);
+    n = snprintf(b, sizeof b, "Name:\ttheforest\nState:\tR (running)\nPid:\t1\nVmSize:\t2000000 kB\nVmRSS:\t1000000 kB\nVmSwap:\t0 kB\nThreads:\t32\n");
+    put_file("/proc/self/status", b, (size_t)n);
+    put_file("/proc/self/statm", "500000 250000 1000 1000 0 200000 0\n", 35);
+    n = snprintf(b, sizeof b, "cpu  100 0 100 1000 0 0 0 0 0 0\ncpu0 25 0 25 250 0 0 0 0 0 0\ncpu1 25 0 25 250 0 0 0 0 0 0\ncpu2 25 0 25 250 0 0 0 0 0 0\ncpu3 25 0 25 250 0 0 0 0 0 0\n");
+    put_file("/proc/stat", b, (size_t)n);
+    n = snprintf(b, sizeof b, "MemTotal: 3400000 kB\nMemFree: 1500000 kB\nMemAvailable: 1500000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
+    put_file("/proc/meminfo", b, (size_t)n);
+    size_t rn = 256 * 1024; void *r = malloc(rn);
+    if (r) { randomGet(r, rn); put_file("/dev/urandom", r, rn); put_file("/dev/random", r, rn); free(r); }
+}

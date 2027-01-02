@@ -1,4 +1,5 @@
-/* Entrada de excepciones. Si es una escritura en la cara ejecutable del JIT, se emula y el hilo sigue como si nada;
+/* Entrada de excepciones. Una escritura en la cara ejecutable del JIT se emula y el hilo sigue;
+   un fallo de memoria del juego se le entrega como SIGSEGV (senales.c);
    cualquier otra cosa va al camino normal de libnx (copiado abajo), que escribe el error en el log.
    El kernel atiende una excepcion a la vez por proceso: g_fx y su pila no necesitan candado. */
 .section .bss.jit_fx, "aw", %nobits
@@ -18,15 +19,10 @@ __libnx_exception_entry:
     ldr w2, [x1, #108]              /* esr */
     lsr w3, w2, #26
     cmp w3, #0x24                   /* data abort de usuario */
+    b.eq 2f
+    cmp w3, #0x20                   /* instruction abort de usuario */
     b.ne orig_exception_entry
-    tbz w2, #6, orig_exception_entry    /* solo escrituras */
-    ldr x3, [x1, #112]              /* far */
-    adrp x4, g_jit_base
-    ldr x4, [x4, #:lo12:g_jit_base]
-    sub x3, x3, x4
-    lsr x3, x3, #29                 /* JIT_SPAN = 2^29 */
-    cbnz x3, orig_exception_entry
-
+2:
     adrp x2, g_fx_busy
     mov w3, #1
     str w3, [x2, #:lo12:g_fx_busy]   /* el GC no debe parar este hilo a medias */
@@ -61,6 +57,8 @@ __libnx_exception_entry:
     ldr w3, [x1, #108]
     str w3, [x2, #272]
     str w0, [x2, #276]
+    ldr w3, [x1, #96]
+    str w3, [x2, #280]              /* pstate */
     add x3, x2, #288
     stp q0, q1, [x3, #0]
     stp q2, q3, [x3, #32]
@@ -86,7 +84,7 @@ __libnx_exception_entry:
     add x3, x3, #:lo12:g_fx_top
     mov sp, x3
     mov x0, x2
-    bl jit_emulate_store
+    bl fault_fix
     mov w22, w0
     mov sp, x21
     mov x2, x23
@@ -127,6 +125,8 @@ __libnx_exception_entry:
     str x3, [x1, #72]
     ldp x3, x4, [x2, #248]
     stp x3, x4, [x1, #80]
+    ldr w3, [x2, #280]
+    str w3, [x1, #96]
 1:
     ldr x9, [x2, #72]
     ldp x10, x11, [x2, #80]
@@ -146,6 +146,18 @@ __libnx_exception_entry:
 .global g_fx_code_end
 g_fx_code_end:
 .size __libnx_exception_entry, .-__libnx_exception_entry
+
+/* Vuelta de un manejador de senal: una escritura a una direccion imposible entra otra vez por arriba y fault_fix
+   repone todos los registros guardados (x0 = ucontext, que quedo en la pila). */
+.global sig_tramp
+sig_tramp:
+    add x0, sp, #128
+    mov x1, #0x5f5f0000
+    movk x1, #0x7f5f, lsl #32
+.global sig_tramp_trap
+sig_tramp_trap:
+    str xzr, [x1]
+    b .
 
 /* ---- de aqui abajo: exception.s de libnx (licencia ISC, (c) libnx Authors), con la entrada renombrada ---- */
 .macro CODE_BEGIN name
