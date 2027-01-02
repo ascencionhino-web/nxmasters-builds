@@ -1,6 +1,8 @@
 /* Adaptadores entre la libc de Android (bionic) y la de la Switch (newlib). Solo lo que el juego importa de verdad
    (ver import_list.inc). Los tamanos/disposiciones de bionic arm64 estan copiados a mano; si algo falla, el log lo dira. */
 #include <errno.h>
+#include <stddef.h>
+#include <sys/time.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <malloc.h>
@@ -506,9 +508,13 @@ size_t compat_strftime(char *s, size_t n, const char *fmt, const BTm *b) {
     return strftime(s, n, fmt, &t);
 }
 typedef struct { long sec, nsec; } BTs;
+static long long realtime_ns(void) {   /* con fraccion de segundo: con time() las esperas con tope fallaban hasta por 1 s */
+    struct timeval tv; gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000000000ll + (long long)tv.tv_usec * 1000;
+}
 int compat_clock_gettime(int id, BTs *ts) {
     if (id == 0 || id == 5) {                 /* REALTIME */
-        ts->sec = (long)time(NULL); ts->nsec = 0; return 0;
+        long long r = realtime_ns(); ts->sec = (long)(r / 1000000000ll); ts->nsec = (long)(r % 1000000000ll); return 0;
     }
     u64 ns = armTicksToNs(armGetSystemTick());  /* MONOTONIC, BOOTTIME, CPU... */
     ts->sec = (long)(ns / 1000000000ull); ts->nsec = (long)(ns % 1000000000ull);
@@ -528,10 +534,18 @@ long compat_sysconf(int n) {
         default: return -1;
     }
 }
+static long futex_call(int *addr, int op, int val, const BTs *to);
 /* syscall: gettid (178), rt_sigprocmask (135) y process_vm_readv (270, DXVK lee su propia memoria). */
 struct tfx_iov { void *base; size_t len; };
 long compat_syscall(long n, ...) {
     if (n == 178) return compat_gettid();
+    if (n == 98 || n == 278) {
+        va_list ap; va_start(ap, n);
+        long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = n == 98 ? va_arg(ap, long) : 0;
+        va_end(ap);
+        if (n == 278) { randomGet((void *)a, (size_t)b); return b; }   /* getrandom */
+        return futex_call((int *)a, (int)b, (int)c, (const BTs *)d);
+    }
     if (n == 135) return 0;
     if (n == 270) {   /* process_vm_readv: mismo proceso -> copiar remote_iov a local_iov */
         va_list ap; va_start(ap, n);
@@ -749,7 +763,7 @@ int compat_pthread_cond_wait(void *c, void *m) {
 int compat_pthread_cond_timedwait(void *c, void *m, const BTs *abs) {
     int clk = ((int *)c)[1];
     long long now, tgt = (long long)abs->sec * 1000000000ll + abs->nsec;
-    if (clk == 1) now = (long long)armTicksToNs(armGetSystemTick()); else now = (long long)time(NULL) * 1000000000ll;
+    if (clk == 1) now = (long long)armTicksToNs(armGetSystemTick()); else now = realtime_ns();
     long long d = tgt - now; if (d < 0) d = 0;
     return cond_wait_ns(c, m, d);
 }
@@ -759,6 +773,43 @@ _Static_assert(sizeof(Semaphore) <= 16, "Semaphore no cabe en sem_t");
 int compat_sem_init(void *s, int sh, unsigned v) { (void)sh; memset(s, 0, 16); semaphoreInit((Semaphore *)s, v); return 0; }
 int compat_sem_post(void *s) { semaphoreSignal((Semaphore *)s); return 0; }
 int compat_sem_wait(void *s) { semaphoreWait((Semaphore *)s); return 0; }
+int compat_sem_getvalue(void *s, int *v) { *v = (int)((Semaphore *)s)->count; return 0; }
+int compat_sem_trywait(void *s) { if (semaphoreTryWait((Semaphore *)s)) return 0; errno = EAGAIN; return -1; }
+#define B_ETIMEDOUT 110   /* el numero de Linux: el de newlib es otro */
+int compat_sem_timedwait(void *sp, const BTs *abs) {
+    Semaphore *s = sp; int r = 0;
+    long long tgt = (long long)abs->sec * 1000000000ll + abs->nsec;
+    mutexLock(&s->mutex);
+    while (!s->count) {
+        long long d = tgt - realtime_ns();
+        if (d <= 0) { r = -1; break; }
+        condvarWaitTimeout(&s->condvar, &s->mutex, (u64)d);
+    }
+    if (!r) s->count--;
+    mutexUnlock(&s->mutex);
+    if (r) errno = B_ETIMEDOUT;
+    return r;
+}
+
+/* futex: lo usa la libreria estandar de Rust (el JIT) para sus candados y esperas */
+static long futex_call(int *addr, int op, int val, const BTs *to) {
+    int cmd = op & 0x7f;
+    if (cmd == 1 || cmd == 10) { svcSignalToAddress(addr, SignalType_Signal, 0, val == 0x7fffffff ? -1 : val); return 0; }
+    if (cmd == 0 || cmd == 9) {
+        s64 ns = -1;
+        if (to) {
+            ns = (s64)to->sec * 1000000000ll + to->nsec;
+            if (cmd == 9) ns -= (op & 0x100) ? realtime_ns() : (s64)armTicksToNs(armGetSystemTick());   /* tope absoluto */
+            if (ns < 0) ns = 0;
+        }
+        Result rc = svcWaitForAddress(addr, ArbitrationType_WaitIfEqual, val, ns);
+        if (R_SUCCEEDED(rc)) return 0;
+        errno = rc == KERNELRESULT(TimedOut) ? B_ETIMEDOUT : EAGAIN;   /* EAGAIN: el valor ya habia cambiado */
+        return -1;
+    }
+    static int n; if (n++ < 5) plog("futex: operacion %d no soportada", cmd);
+    errno = ENOSYS; return -1;
+}
 
 /* rwlock: exclusivo y recursivo (simple y seguro; sin lectores simultaneos) */
 int compat_pthread_rwlock_rdlock(void *l) { rmutexLock(RMTX(l)); return 0; }
@@ -945,6 +996,69 @@ int compat_pthread_join(unsigned long th, void **ret) {
     return 0;
 }
 int compat_pthread_detach(unsigned long th) { ThRec *r = (ThRec *)(uintptr_t)th; if (r) r->detached = 1; return 0; }
-unsigned long compat_pthread_self(void) { return (unsigned long)(uintptr_t)(t_self ? t_self : &g_main_rec); }
+unsigned long compat_pthread_self(void) {
+    if (t_self) return (unsigned long)(uintptr_t)t_self;
+    if (!g_main_rec.started) { g_main_rec.t = *threadGetSelf(); g_main_rec.started = 1; }   /* hilo que no creo el juego */
+    return (unsigned long)(uintptr_t)&g_main_rec;
+}
+/* El GC de Mono necesita saber donde esta la pila de cada hilo */
+int compat_pthread_getattr_np(unsigned long th, void *a) {
+    const Thread *t = th == compat_pthread_self() ? threadGetSelf() : &((ThRec *)(uintptr_t)th)->t;
+    memset(a, 0, 56);
+    *(void **)((char *)a + 8) = t->stack_mirror; *(size_t *)((char *)a + 16) = t->stack_sz;
+    return 0;
+}
+int compat_pthread_attr_getstack(const void *a, void **base, size_t *sz) { *base = *(void *const *)((const char *)a + 8); *sz = *(const size_t *)((const char *)a + 16); return 0; }
+int compat_pthread_attr_getdetachstate(const void *a, int *st) { *st = *(const unsigned *)a & 1; return 0; }
+
+/* ---------- parada de hilos para el GC de Mono (Boehm) ----------
+   En Android manda una senal a cada hilo; su manejador (GC_suspend_handler, +0x47c828) anota el sp, avisa por un
+   semaforo y duerme hasta la otra senal. Aqui no hay senales: el hilo se pausa desde fuera y se anota por el lo mismo,
+   con sus registros copiados debajo de su pila para que el GC tambien los revise.
+   Con hilos pausados no se puede usar plog ni malloc (el pausado podria tener su candado). */
+#include "loader.h"
+extern SoImage g_so;
+extern volatile uint32_t g_fx_busy;                       /* excp.s: hay una excepcion a medias */
+extern char __libnx_exception_entry[], g_fx_code_end[];
+#define GC_SIG_SUSPEND 0x1e
+#define GC_SIG_RESTART 0x18
+typedef struct { void *next; unsigned long id; int sig, pad; uint64_t last_stop; uint64_t stack_ptr; } GcThread;   /* +0x10 sig, +0x18, +0x20 */
+_Static_assert(offsetof(GcThread, last_stop) == 0x18 && offsetof(GcThread, stack_ptr) == 0x20, "GC_Thread_Rep de libmain");
+unsigned g_gc_stops;
+int compat_pthread_kill(unsigned long th, int sig) {
+    ThRec *r = (ThRec *)(uintptr_t)th;
+    if (sig != GC_SIG_SUSPEND && sig != GC_SIG_RESTART) return 0;
+    if (!r || r == t_self) return 0;
+    static GcThread *(*lookup)(unsigned long);
+    static uint64_t *stop_count; static void *ack;
+    if (!lookup) {
+        stop_count = so_find(&g_so, "GC_stop_count");
+        ack = so_find(&g_so, "GC_suspend_ack_sem");
+        lookup = (GcThread *(*)(unsigned long))so_find(&g_so, "GC_lookup_thread");
+        if (!lookup || !stop_count || !ack) { lookup = NULL; return 3; }
+    }
+    if (sig == GC_SIG_RESTART) {
+        if (R_FAILED(svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable))) return 3;
+        semaphoreSignal(ack);
+        return 0;
+    }
+    static ThreadContext c;                                /* solo el hilo del GC pasa por aqui */
+    for (;;) {
+        if (R_FAILED(svcSetThreadActivity(r->t.handle, ThreadActivity_Paused))) return 3;   /* ESRCH: ya termino */
+        if (R_FAILED(svcGetThreadContext3(&c, r->t.handle))) { svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable); return 3; }
+        uintptr_t pc = c.pc.x;
+        if (!g_fx_busy && !(pc >= (uintptr_t)__libnx_exception_entry && pc < (uintptr_t)g_fx_code_end)) break;
+        svcSetThreadActivity(r->t.handle, ThreadActivity_Runnable);   /* estaba en una excepcion: dejarla acabar */
+        svcSleepThread(20000);
+    }
+    uint64_t *save = (uint64_t *)((c.sp - 512) & ~15ull);
+    for (int i = 0; i < 29; i++) save[i] = c.cpu_gprs[i].x;
+    save[29] = c.fp; save[30] = c.lr; save[31] = 0;
+    GcThread *g = lookup(th);
+    if (g) { g->stack_ptr = (uint64_t)(uintptr_t)save; g->sig = 0; g->last_stop = *stop_count; }
+    __atomic_add_fetch(&g_gc_stops, 1, __ATOMIC_RELAXED);
+    semaphoreSignal(ack);
+    return 0;
+}
 int compat_pthread_equal(unsigned long a, unsigned long b) { return a == b; }
 int compat_pthread_setname_np(unsigned long t, const char *n) { (void)t; (void)n; return 0; }

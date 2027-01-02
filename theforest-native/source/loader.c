@@ -236,6 +236,16 @@ int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void 
     if (do_relr(so, relr, relrsz, err, errn)) return -1;     /* primero las relativas: no dependen de simbolos */
     if (do_rela(so, rela, relasz, 0, err, errn)) return -1;
     if (do_rela(so, jmprel, pltrelsz, 1, err, errn)) return -1;
+
+    /* mrs xN, cntvct_el0 (reloj virtual) esta bloqueado en Horizon: se cambia por cntpct_el0, que es el mismo reloj */
+    int nclk = 0;
+    for (int k = 0; k < so->nsegs; k++) {
+        const SegPerm *sg = &so->segs[k];
+        if (!(sg->prot & PLAT_X) || sg->off == so->stub_off) continue;
+        uint32_t *w = (uint32_t *)(so->rw + sg->off);
+        for (size_t i = 0; i < sg->size / 4; i++) if ((w[i] & ~31u) == 0xD53BE040u) { w[i] ^= 0x60; nclk++; }
+    }
+    if (nclk) plog("reloj cntvct -> cntpct: %d lugares", nclk);
     return 0;
 }
 

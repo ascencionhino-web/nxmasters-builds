@@ -6,6 +6,9 @@
 g_fx:       .skip 800
 g_fx_stack: .skip 0x2000
 g_fx_top:
+.global g_fx_busy
+.balign 4
+g_fx_busy:  .skip 4
 .section .text.__libnx_exception_entry, "ax", %progbits
 .global __libnx_exception_entry
 .type __libnx_exception_entry, %function
@@ -24,6 +27,9 @@ __libnx_exception_entry:
     lsr x3, x3, #29                 /* JIT_SPAN = 2^29 */
     cbnz x3, orig_exception_entry
 
+    adrp x2, g_fx_busy
+    mov w3, #1
+    str w3, [x2, #:lo12:g_fx_busy]   /* el GC no debe parar este hilo a medias */
     adrp x2, g_fx
     add x2, x2, #:lo12:g_fx
     ldp x3, x4, [x1, #0]
@@ -104,6 +110,8 @@ __libnx_exception_entry:
     mov x1, x19
     mov x0, x20
     mov w5, w22
+    adrp x3, g_fx_busy
+    str wzr, [x3, #:lo12:g_fx_busy]
     cbz w5, 1f
     ldp x3, x4, [x2, #0]
     stp x3, x4, [x1, #0]
@@ -135,6 +143,8 @@ __libnx_exception_entry:
     mov w0, wzr
     svc 0x28                        /* svcReturnFromException(0): el hilo sigue */
     b .
+.global g_fx_code_end
+g_fx_code_end:
 .size __libnx_exception_entry, .-__libnx_exception_entry
 
 /* ---- de aqui abajo: exception.s de libnx (licencia ISC, (c) libnx Authors), con la entrada renombrada ---- */
