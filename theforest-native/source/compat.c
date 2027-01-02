@@ -28,18 +28,64 @@
 void plog(const char *fmt, ...);
 extern uint64_t g_game_base;
 #include "jitmem.h"
+/* Carpeta actual al estilo de Linux. Con la de newlib ("sdmc:/") C# toma todas las rutas por relativas: el padre de una
+   carpeta nunca llega a "/" y Directory.CreateDirectory se llama a si misma hasta acabarse la memoria. */
+static char g_cwd[400] = "/";
+/* quita "//", "/." y "/carpeta/.." a partir del primer '/' (la SD no los entiende) */
+static void limpiar(char *s) {
+    char *r = strchr(s, '/'); if (!r) return;
+    char *w = r; const char *p = r;
+    while (*p) {
+        while (*p == '/') p++;
+        size_t n = strcspn(p, "/");
+        if (!n) break;
+        if (n == 1 && p[0] == '.') { p += n; continue; }
+        if (n == 2 && p[0] == '.' && p[1] == '.') { while (w > r && *--w != '/') {} p += n; continue; }
+        *w++ = '/'; memmove(w, p, n); w += n; p += n;
+    }
+    if (w == r) *w++ = '/';
+    *w = 0;
+}
 static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
-    const char *r;
+    const char *r = out, *q = p;
     const char *m = strstr(p, "theforest/files");     /* .../ch.plum.theforest/files/<resto> */
-    if (m) { snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1)); r = out; }
-    else if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); r = out; }
-    else { snprintf(out, n, ROOT "/%s", p); r = out; }
+    while (*q == '/') q++;
+    if (m) snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1));
+    else if ((q[0] | 32) == 'c' && q[1] == ':' && (!q[2] || q[2] == '/' || q[2] == '\\')) {   /* ruta de Windows que llego sin traducir */
+        char v[400] = "/"; size_t k = strlen(q + 2); if (k >= sizeof v) k = sizeof v - 1;
+        if (k) { memcpy(v, q + 2, k); v[k] = 0; }
+        for (char *c = v; *c; c++) if (*c == '\\') *c = '/';
+        limpiar(v);
+        if (!strncasecmp(v, "/game", 5) && (!v[5] || v[5] == '/')) snprintf(out, n, GAMEROOT "/game%s", v + 5);
+        else snprintf(out, n, GAMEROOT "/user/C%s", v[1] ? v : "");
+    }
+    else if (p[0] == '/') snprintf(out, n, ROOT "%s", p);
+    else snprintf(out, n, ROOT "%s/%s", g_cwd[1] ? g_cwd : "", p);
+    if (strstr(out, "/.") || strstr(out, "//")) limpiar(out);
     static int nlog; if (nlog < 6 && strstr(p, "TheForest")) { nlog++; plog("fixpath: '%s' -> '%s'", p, r); }   /* cada linea es una escritura en la SD */
     return r;
 }
 #define FIX(p) char _fp[512]; p = fixpath(p, _fp, sizeof _fp)
+
+char *compat_getcwd(char *b, size_t n) {
+    size_t k = strlen(g_cwd) + 1;
+    if (!b) return strdup(g_cwd);
+    if (n < k) { errno = 34; return NULL; }   /* ERANGE */
+    memcpy(b, g_cwd, k); return b;
+}
+int compat_chdir(const char *p) {
+    if (!p) return -1;
+    char v[800]; snprintf(v, sizeof v, "%s%s%s", p[0] == '/' ? "" : g_cwd, p[0] == '/' ? "" : "/", p);
+    limpiar(v);
+    if (v[1]) { FIX(p); struct stat s; if (stat(p, &s)) return -1; }
+    if (strlen(v) >= sizeof g_cwd) return -1;
+    strcpy(g_cwd, v); return 0;
+}
+int compat_mkdir(const char *p, unsigned m) { const char *o = p; FIX(p); int r = mkdir(p, m); static int n; if (n++ < 30) plog("carpeta '%s' -> '%s': %s", o, p, r ? strerror(errno) : "creada"); return r; }
+int compat_rmdir(const char *p) { FIX(p); return rmdir(p); }
+int compat_chmod(const char *p, unsigned m) { (void)m; FIX(p); struct stat s; return stat(p, &s); }
 
 /* ---------- stdout / stderr / __sF: todo va al log ---------- */
 char compat_sf_buf[4096];
