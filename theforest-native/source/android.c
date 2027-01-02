@@ -65,7 +65,7 @@ long compat_write(int fd, const void *buf, size_t n) {
 }
 int compat_close(int fd) {
     int w; Pipe *p = pipe_of(fd, &w);
-    if (!p) { extern int lector_close(int); return lector_close(fd); }
+    if (!p) { extern int lector_close(int); extern void compat_fd_cerrado(int); compat_fd_cerrado(fd); return lector_close(fd); }
     mutexLock(&g_pipe_mtx);
     if (w) p->closed_w = 1;
     condvarWakeAll(&g_pipe_cv);

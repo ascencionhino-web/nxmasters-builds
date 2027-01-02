@@ -343,17 +343,17 @@ typedef struct { int32_t sType; const void *pNext; uint32_t flags; size_t size; 
 static int32_t my_vkCreatePipelineCache(void *dev, const VkPCacheCI *ci, const void *alloc, uint64_t *out) {
     int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreatePipelineCache");
     VkPCacheCI c = *ci; void *buf = NULL;
-    if (!c.size) {
+    {   /* la nuestra si es mas grande: la que trae el mod (vk_pipeline.cache) se queda a medias al salir con HOME */
         FILE *fp = fopen(PCACHE_PATH, "rb");
         if (fp) {
             fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
-            if (n > 0 && (buf = malloc((size_t)n)) && fread(buf, 1, (size_t)n, fp) == (size_t)n) { c.size = (size_t)n; c.data = buf; }
+            if (n > 0 && (size_t)n > ci->size && (buf = malloc((size_t)n)) && fread(buf, 1, (size_t)n, fp) == (size_t)n) { c.size = (size_t)n; c.data = buf; }
             fclose(fp);
         }
     }
     int32_t r = f(dev, &c, alloc, out);
-    if (r != 0 && buf) { c.size = 0; c.data = NULL; r = f(dev, &c, alloc, out); plog("vk: cache de la SD no valida, se empieza de cero"); }
-    plog("vk: cache de pipelines: el juego trae %zu bytes, de la SD %zu bytes -> %d", ci->size, buf ? c.size : 0, r);
+    if (r != 0 && c.size) { c.size = 0; c.data = NULL; r = f(dev, &c, alloc, out); plog("vk: cache de la SD no valida, se empieza de cero"); }
+    plog("vk: cache de pipelines: el juego trae %zu bytes, se usan %zu %s -> %d", ci->size, c.size, buf ? "de la nuestra" : "de la suya", r);
     free(buf);
     if (r == 0 && !g_pc) { g_pc_dev = dev; g_pc = *out; }
     return r;

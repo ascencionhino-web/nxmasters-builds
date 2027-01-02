@@ -312,6 +312,16 @@ FILE *compat_funopen(const void *c, void *rd, void *wr, void *sk, void *cl) {
 }
 
 /* ---------- open: banderas de Linux/bionic -> newlib ---------- */
+/* codigo traducido que guarda el mod: sin fsync la SD no apunta el tamano nuevo y al salir con HOME se pierde todo */
+static int g_jitc_fd = -1;
+void compat_fd_cerrado(int fd) { if (fd == g_jitc_fd) g_jitc_fd = -1; }
+void compat_jitcache_tick(void) {
+    static long ant; static int fdant = -1, n; struct stat s;
+    if (g_jitc_fd < 0 || fstat(g_jitc_fd, &s)) return;
+    if (fdant == g_jitc_fd && s.st_size == ant) return;
+    fsync(g_jitc_fd); ant = (long)s.st_size; fdant = g_jitc_fd;
+    if (n++ < 12) plog("jit: cache de codigo en la SD: %ld KB", ant >> 10);
+}
 int compat_open(const char *p, int fl, ...) {
     FIX(p);
     if (is_save_path(p)) { if (fl & 0x243) w_forget(p); else w_flush_path(p); if (fl & 0x40) mkdir_parents(p); }
@@ -322,6 +332,7 @@ int compat_open(const char *p, int fl, ...) {
     if (fl & 0x400) nf |= O_APPEND;
     int fd = open(p, nf, 0644);
     if (fd < 0) compat_note_missing("archivo (open)", p, (fl & 3) ? "escritura" : "lectura");
+    if (fd >= 0 && (fl & 3) && strstr(p, "/jit_cache/")) { g_jitc_fd = fd; plog("jit: cache de codigo abierta para escribir (fl=0x%x)", fl); }
     { extern void lector_open(int, int); lector_open(fd, (fl & 3) == 0 && strstr(p, "/game/") != NULL); }
     return fd;
 }
@@ -1173,10 +1184,10 @@ static ThRec g_sdl_rec;
 void compat_cpu_main(const Thread *t) { g_sdl_rec.t = *t; g_sdl_rec.started = 1; }
 typedef struct { uint64_t v[9]; int n; } Muestra;   /* [0] = pc, despues quien lo llamo */
 static void nombre(char *o, size_t n, uint64_t a) {
-    extern char __start__[]; struct { const char *f; void *b; const char *s; void *sa; } d = { 0 };
+    extern char _start[]; struct { const char *f; void *b; const char *s; void *sa; } d = { 0 };
     if (JIT_IN(a)) snprintf(o, n, "jit+%llx", (unsigned long long)(a - g_jit_base));
     else if (compat_dladdr((void *)(uintptr_t)a, &d)) snprintf(o, n, "%s+%llx", strstr(d.f, "dxvk") ? "dxvk" : "mod", (unsigned long long)(a - (uint64_t)(uintptr_t)d.b));
-    else if (a >= (uint64_t)(uintptr_t)__start__ && a < (uint64_t)(uintptr_t)__start__ + (256u << 20)) snprintf(o, n, "nro+%llx", (unsigned long long)(a - (uint64_t)(uintptr_t)__start__));
+    else if (a >= (uint64_t)(uintptr_t)_start && a < (uint64_t)(uintptr_t)_start + (256u << 20)) snprintf(o, n, "nro+%llx", (unsigned long long)(a - (uint64_t)(uintptr_t)_start));
     else snprintf(o, n, "%llx", (unsigned long long)a);
 }
 static int muestra(ThRec *r, Muestra *m) {

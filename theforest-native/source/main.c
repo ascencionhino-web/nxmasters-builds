@@ -341,6 +341,7 @@ int main(void) {
                 struct mallinfo mi = mallinfo();
                 plog("estado: heap %u MB en uso de %llu MB del proceso, %u paradas del GC", (unsigned)((size_t)mi.uordblks >> 20), (unsigned long long)(tot >> 20), g_gc_stops);
                 vk_dx_report(); vk_cache_tick(); (void)usa;
+                { extern void compat_jitcache_tick(void); compat_jitcache_tick(); }
                 { extern void compat_cpu_report(void); compat_cpu_report(); }
             }
         }
