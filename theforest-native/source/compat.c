@@ -17,13 +17,18 @@
 #include "log.h"
 #include "guard.h"
 
-#define ROOT "sdmc:/switch/payback3/fs"
+#define ROOT "sdmc:/switch/theforest-native/fs"
+#define GAMEROOT "sdmc:/switch/theforest-native"   /* aqui van las carpetas game/ y user/ del juego */
 
-/* ---------- rutas: el juego pide /data/..., /sdcard/... -> carpeta propia en la SD ---------- */
+/* ---------- rutas: el juego pide /sdcard/Android/data/ch.plum.theforest/files/{game,user}/... ----------
+   Eso lo mandamos a sdmc:/switch/theforest-native/{game,user}/... (carpetas cortas en la SD). El resto
+   de rutas absolutas (/tmp, /dev, ...) van a .../fs para no ensuciar. */
 static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
-    if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); return out; }
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
+    const char *m = strstr(p, "theforest/files");     /* .../ch.plum.theforest/files/<resto> */
+    if (m) { snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1)); return out; }
+    if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); return out; }
     snprintf(out, n, ROOT "/%s", p);
     return out;
 }
