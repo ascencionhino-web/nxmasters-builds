@@ -11,8 +11,10 @@ El log queda en `log.txt`.
 
 | Fecha | Commit | Que salio en la prueba | Causa | Arreglo |
 |---|---|---|---|---|
-| 2027-01-01 | (este) | Mas de 2000 funciones traducidas, lee `globalgamemanagers`, llega a `mono_jit_init_version`; `Mono requires /proc to be mounted` y exit(1) | No existe `/proc` | Archivos de mentira en `fs/proc` y `fs/dev` (`compat_proc_files`) |
-| 2027-01-01 | (este) | Sin probar aun: visto en el codigo | El GC de Mono falla a proposito para tantear memoria y espera un SIGSEGV | `senales.c`: los fallos del juego se entregan a su manejador |
+| 2027-01-01 | (este) | El GC de Mono tantea la memoria (`[segv 0]`) y sigue; `mono_threads_platform_register: failed to create handle` | `getrlimit` respondia 0 sin llenar el dato: Mono usaba basura | Rellenan su respuesta: getrlimit, uname, statfs, statvfs, getrusage, getresuid, clock_getres, gethostname, sched param, poll, select |
+| 2027-01-01 | (este) | Sin probar aun: visto en el codigo | getpwuid/popen/getprotobyname devolvian -1 como puntero; `process_vm_readv` no leia; ftruncate fallaba | NULL / implementados |
+| 2027-01-01 | 430dd2f | Mas de 2000 funciones traducidas, lee `globalgamemanagers`, llega a `mono_jit_init_version`; `Mono requires /proc to be mounted` y exit(1) | No existe `/proc` | Archivos de mentira en `fs/proc` y `fs/dev` (`compat_proc_files`) |
+| 2027-01-01 | 430dd2f | Sin probar aun: visto en el codigo | El GC de Mono falla a proposito para tantear memoria y espera un SIGSEGV | `senales.c`: los fallos del juego se entregan a su manejador |
 | 2027-01-01 | f3ea1eb | El JIT ya ejecuta; tipo 256 en +0x967400, esr 0x6234fa61 | `mrs cntvct_el0`: Horizon bloquea el reloj virtual | Se cambia por `cntpct_el0` al cargar (5 lugares en libmain) |
 | 2027-01-01 | f3ea1eb | Sin probar aun: se vieron leyendo el codigo | `syscall(98)` futex, pila de los hilos, semaforos con tope y `pthread_kill` no hacian nada | Implementados (ver abajo) |
 | 2027-01-01 | 48fc58c | tipo 256, far 0x35dc1ff000 al ejecutar la 1a funcion del JIT | mmap con PROT_EXEC daba memoria normal | Memoria doble con CodeMemory (`jitmem.c`, `jitstore.c`, `excp.s`) |

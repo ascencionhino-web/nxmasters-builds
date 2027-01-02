@@ -420,7 +420,7 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
        svcMapPhysicalMemory, pero SOLO dentro de la region 'alias'. Volcamos las regiones al log
        e intentamos svcMapPhysicalMemory; si la direccion no esta en alias, caemos al heap y el
        log dice las regiones para pivotar. */
-    if (a) {
+    if (a && (uintptr_t)a < 0x200000000ull) {   /* solo las fijas del mod; el GC de Mono da pistas del heap que da igual cumplir */
         dump_regions_once();
         u64 aslr_b = 0, aslr_s = 0;
         svcGetInfo(&aslr_b, 12, CUR_PROCESS_HANDLE, 0);   /* AslrRegionAddress */
@@ -531,12 +531,75 @@ long compat_sysconf(int n) {
         case 96: case 97: { u64 m = 0; svcGetInfo(&m, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
                             int n = __builtin_popcountll(m & 0xf); return n ? n : 3; }   /* 4 desde el forwarder */
         case 98: case 99: return 262144;    /* paginas: ~1 GB */
+        case 4: return 1024;                /* _SC_OPEN_MAX */
+        case 6: return 100;                 /* _SC_CLK_TCK */
+        case 71: case 72: return 4096;      /* tamano de buffer para getgrgid_r / getpwuid_r */
         default: return -1;
     }
 }
+/* Estas devolvian 0 ("bien") sin llenar la respuesta y el juego usaba basura de la pila: Mono sacaba de getrlimit cuantos
+   manejadores reservar y fallaba con "mono_threads_platform_register: failed to create handle". */
+int compat_getrlimit(int what, uint64_t *l) { l[0] = what == 7 ? 1024 : what == 3 ? 8u << 20 : ~0ull; l[1] = what == 7 ? 1024 : ~0ull; return 0; }   /* 7 = archivos, 3 = pila */
+int compat_uname(char *u) {   /* 6 campos de 65 bytes */
+    static const char *const v[6] = { "Linux", "localhost", "4.9.0", "#1", "aarch64", "" };
+    memset(u, 0, 6 * 65);
+    for (int i = 0; i < 6; i++) strcpy(u + i * 65, v[i]);
+    return 0;
+}
+int compat_gethostname(char *b, size_t n) { snprintf(b, n, "localhost"); return 0; }
+int compat_clock_getres(int id, BTs *t) { (void)id; if (t) { t->sec = 0; t->nsec = 52; } return 0; }   /* reloj de 19.2 MHz */
+int compat_getrusage(int who, void *r) { (void)who; memset(r, 0, 144); return 0; }
+int compat_getresuid(unsigned *r, unsigned *e, unsigned *s) { *r = *e = *s = 0; return 0; }
+int compat_statfs(const char *p, uint64_t *o) {   /* arm64: type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen, frsize... (120 bytes) */
+    (void)p; memset(o, 0, 120); o[0] = 0x4d44; o[1] = 4096; o[2] = 8u << 20; o[3] = o[4] = 2u << 20; o[8] = 255; o[9] = 4096; return 0;
+}
+int compat_statvfs(const char *p, uint64_t *o) {  /* bsize, frsize, blocks, bfree, bavail, files, ffree, favail, fsid, flag, namemax */
+    (void)p; memset(o, 0, 112); o[0] = o[1] = 4096; o[2] = 8u << 20; o[3] = o[4] = 2u << 20; o[10] = 255; return 0;
+}
+int compat_poll(void *f, unsigned long n, int ms) {   /* sin sockets ni pipes de verdad: nada listo, pero se respeta la espera */
+    for (unsigned long i = 0; i < n; i++) ((short *)f)[i * 4 + 3] = 0;
+    svcSleepThread(ms < 0 ? 100000000ll : (s64)ms * 1000000ll);
+    return 0;
+}
+int compat_select(int n, uint64_t *r, uint64_t *w, uint64_t *e, const long *tv) {   /* sin sockets: solo espera */
+    if (r) memset(r, 0, 128);
+    if (w) memset(w, 0, 128);
+    if (e) memset(e, 0, 128);
+    (void)n; svcSleepThread(tv ? (s64)tv[0] * 1000000000ll + tv[1] * 1000 : 100000000ll);
+    return 0;
+}
+int compat_pthread_getschedparam(unsigned long t, int *pol, int *par) { (void)t; if (pol) *pol = 0; if (par) *par = 0; return 0; }
 static long futex_call(int *addr, int op, int val, const BTs *to);
 /* syscall: gettid (178), rt_sigprocmask (135) y process_vm_readv (270, DXVK lee su propia memoria). */
 struct tfx_iov { void *base; size_t len; };
+/* El mod lee asi memoria que quiza no exista (pilas, punteros del juego): hay que comprobarla antes de copiar. */
+static size_t readable(uintptr_t p, size_t n) {
+    size_t ok = 0;
+    while (ok < n) {
+        MemoryInfo mi; u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, p + ok)) || !(mi.perm & Perm_R)) break;
+        ok = mi.addr + mi.size - p;
+    }
+    return ok < n ? ok : n;
+}
+static long vm_read(const struct tfx_iov *l, unsigned long ln, const struct tfx_iov *r, unsigned long rn) {
+    if (!l || !r) { errno = EINVAL; return -1; }
+    unsigned long li = 0, ri = 0; size_t lo = 0, ro = 0, total = 0;
+    while (li < ln && ri < rn) {
+        size_t a = l[li].len - lo, b = r[ri].len - ro, c = a < b ? a : b;
+        if (c) {
+            size_t k = readable((uintptr_t)r[ri].base + ro, c);
+            memcpy((char *)l[li].base + lo, (char *)r[ri].base + ro, k);
+            total += k;
+            if (k < c) { if (!total) { errno = EFAULT; return -1; } return (long)total; }
+        }
+        lo += c; ro += c;
+        if (lo >= l[li].len) { li++; lo = 0; }
+        if (ro >= r[ri].len) { ri++; ro = 0; }
+    }
+    return (long)total;
+}
+long compat_process_vm_readv(int pid, const struct tfx_iov *l, unsigned long ln, const struct tfx_iov *r, unsigned long rn, unsigned long fl) { (void)pid; (void)fl; return vm_read(l, ln, r, rn); }
 long compat_syscall(long n, ...) {
     if (n == 178) return compat_gettid();
     if (n == 98 || n == 278) {
@@ -555,17 +618,7 @@ long compat_syscall(long n, ...) {
         const struct tfx_iov *riov = va_arg(ap, const struct tfx_iov *);
         unsigned long rcnt = va_arg(ap, unsigned long);
         va_end(ap);
-        if (!liov || !riov) return -1;
-        unsigned long li = 0, ri = 0; size_t lo = 0, ro = 0, total = 0;
-        while (li < lcnt && ri < rcnt) {
-            size_t lrem = liov[li].len - lo, rrem = riov[ri].len - ro;
-            size_t c = lrem < rrem ? lrem : rrem;
-            if (c) memcpy((char *)liov[li].base + lo, (char *)riov[ri].base + ro, c);
-            total += c; lo += c; ro += c;
-            if (lo >= liov[li].len) { li++; lo = 0; }
-            if (ro >= riov[ri].len) { ri++; ro = 0; }
-        }
-        return (long)total;
+        return vm_read(liov, lcnt, riov, rcnt);
     }
     plog("syscall(%ld) no soportado", n);
     return -1;
