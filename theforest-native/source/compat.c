@@ -24,6 +24,7 @@
    Eso lo mandamos a sdmc:/switch/theforest-native/{game,user}/... (carpetas cortas en la SD). El resto
    de rutas absolutas (/tmp, /dev, ...) van a .../fs para no ensuciar. */
 void plog(const char *fmt, ...);
+extern uint64_t g_game_base;
 static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
@@ -405,8 +406,9 @@ static void dump_regions_once(void) {
     }
 }
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
-    (void)prot;
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
+    if (prot & 4) { static int nx; if (nx < 24) { nx++; plog("mmap EJECUTABLE: pista 0x%llx len 0x%zx prot=%d flags=0x%x fd=%d (llama +0x%llx)",
+        (unsigned long long)(uintptr_t)a, len, prot, fl, fd, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); } }
 
     /* El recompilador pide su ImageBase (0x140000000) como PISTA de direccion y exige que mmap
        devuelva esa direccion EXACTA. En Horizon, svcMapMemory no vale para direcciones arbitrarias

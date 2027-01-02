@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "loader.h"
+#include "elf64.h"
 
 void plog(const char *fmt, ...);
 void guard_fail(const char *why) __attribute__((noreturn));
@@ -83,4 +84,52 @@ void *compat_dlsym(void *handle, const char *name) {
 }
 int compat_dlclose(void *h) { (void)h; return 0; }
 char *compat_dlerror(void) { char *e = g_dlerr[0] ? g_dlerr : (char *)0; g_dlerr[0] = 0; return e; }
-int compat_dladdr(void *addr, void *info) { (void)addr; (void)info; return 0; }
+
+/* El codigo del mod busca su propia imagen en memoria con dl_iterate_phdr ("native_call: own image not found") y
+   libunwind la usa para las excepciones de C++. Se informan las librerias cargadas por nosotros. */
+extern SoImage g_so;
+static const SoImage *img_at(int i, const char **name) {   /* 0 = libmain, 1.. = dlopen */
+    static char path[MAXLIB][160];
+    if (i == 0) { *name = "sdmc:/switch/theforest-native/libmain.so"; return g_so.active ? &g_so : NULL; }
+    i--;
+    if (i >= MAXLIB || g_libs[i].vulkan || !g_libs[i].img.active) return NULL;
+    /* durante su init_array todavia no tiene nombre puesto */
+    snprintf(path[i], sizeof path[i], "sdmc:/switch/theforest-native/%s", g_libs[i].name[0] ? g_libs[i].name : "libhp_dxvk_192.so");
+    *name = path[i];
+    return &g_libs[i].img;
+}
+typedef struct { uint64_t addr; const char *name; const void *phdr; uint16_t phnum; uint64_t adds, subs; size_t tls_modid; void *tls_data; } BPhdrInfo;
+_Static_assert(sizeof(BPhdrInfo) == 64, "dl_phdr_info de bionic arm64");
+int compat_dl_iterate_phdr(int (*cb)(void *, size_t, void *), void *data) {
+    int n = 0, r = 0;
+    const char *nm;
+    for (int i = 0; i <= MAXLIB; i++) if (img_at(i, &nm)) n++;
+    static int nlog; if (nlog < 4) { nlog++; plog("dl_iterate_phdr: %d librerias (llama 0x%llx)", n, (unsigned long long)(uintptr_t)__builtin_return_address(0)); }
+    for (int i = 0; i <= MAXLIB && !r; i++) {
+        const SoImage *im = img_at(i, &nm);
+        if (!im) continue;
+        BPhdrInfo bi = { im->base, nm, im->phdr, im->phnum, (uint64_t)n, 0, im->tls_memsz ? (size_t)i + 1 : 0, NULL };
+        r = cb(&bi, sizeof bi, data);
+    }
+    return r;
+}
+typedef struct { const char *fname; void *fbase; const char *sname; void *saddr; } BDlInfo;
+int compat_dladdr(void *addr, void *info) {
+    uint64_t a = (uint64_t)(uintptr_t)addr;
+    const char *nm;
+    for (int i = 0; i <= MAXLIB; i++) {
+        const SoImage *im = img_at(i, &nm);
+        if (!im || a < im->base || a >= im->base + im->span) continue;
+        BDlInfo *d = info;
+        d->fname = nm; d->fbase = (void *)(uintptr_t)im->base; d->sname = NULL; d->saddr = NULL;
+        const E64_Sym *s = (const E64_Sym *)(uintptr_t)(im->base + im->symtab);
+        const char *str = (const char *)(uintptr_t)(im->base + im->strtab);
+        for (size_t k = 1; k < im->nsyms; k++) {
+            uint64_t v = im->base + s[k].st_value;
+            if (s[k].st_shndx == 0 || (s[k].st_info & 15) == 6 || s[k].st_name >= im->strsz) continue;   /* 6 = TLS */
+            if (a == v || (a > v && a < v + s[k].st_size)) { d->sname = str + s[k].st_name; d->saddr = (void *)(uintptr_t)v; break; }
+        }
+        return 1;
+    }
+    return 0;
+}

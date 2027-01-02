@@ -172,6 +172,9 @@ int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void 
     so->total = (size_t)UP(so->span + (uint64_t)SO_STUB_MAX * SO_STUB_SIZE, 0x1000);
     if (plat_image_alloc(&so->img, so->total, err, errn)) return -1;
     so->rw = (uint8_t *)so->img.rw; so->base = so->img.base;
+    so->phdr = malloc((size_t)eh->e_phnum * sizeof(E64_Phdr));
+    if (!so->phdr) return fail(err, errn, "sin memoria para los program headers");
+    memcpy(so->phdr, ph, (size_t)eh->e_phnum * sizeof(E64_Phdr)); so->phnum = eh->e_phnum;
 
     /* segmentos: se copian y se anota el permiso de cada uno (por paginas) */
     for (int i = 0; i < eh->e_phnum; i++) {

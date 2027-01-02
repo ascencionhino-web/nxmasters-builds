@@ -26,7 +26,7 @@ alignas(16) u8 __nx_exception_stack[0x4000];
 u32 __nx_exception_ignoredebug = 1;
 u64 __nx_exception_stack_size = sizeof __nx_exception_stack;
 
-static SoImage g_so;
+SoImage g_so;
 static jmp_buf g_jb;
 static Thread *g_main_thr;
 static const char *g_why;

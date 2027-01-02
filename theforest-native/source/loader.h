@@ -29,6 +29,7 @@ typedef struct {
     int nsegs;
     size_t n_rela, n_relr, n_abs64, n_glob, n_jump, n_rel, n_import_real, n_import_stub, n_local, n_weak0;
     size_t n_tls;
+    void *phdr; uint16_t phnum;  /* copia de los program headers (dl_iterate_phdr) */
     uint64_t tls_vaddr;          /* offset del template TLS (.tdata) dentro de la imagen */
     size_t tls_filesz, tls_memsz, tls_boff;   /* tamanos del TLS y offset del bloque desde TPIDR_EL0 */
 } SoImage;
