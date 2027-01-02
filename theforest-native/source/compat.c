@@ -370,18 +370,41 @@ void *compat_readdir(void *d) {
 
 /* ---------- memoria ---------- */
 int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; *out = p; return 0; }
-void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
-    (void)a; (void)prot;
-    void *p = memalign(0x1000, (len + 0xfff) & ~0xfffu);
-    if (!p) return (void *)-1;
-    if ((fl & 0x20) || fd < 0) { memset(p, 0, len); return p; }   /* anonimo: memoria en blanco */
-    /* respaldado por archivo (p.ej. el recompilador mapea TheForest.exe): reservar y leer su contenido */
+static void mmap_readinto(void *dst, size_t len, int fd, long off) {
+    if (fd < 0) return;
     long cur = lseek(fd, 0, SEEK_CUR);
     lseek(fd, off, SEEK_SET);
     size_t done = 0;
-    while (done < len) { ssize_t r = read(fd, (char *)p + done, len - done); if (r <= 0) break; done += (size_t)r; }
-    if (done < len) memset((char *)p + done, 0, len - done);   /* el resto en 0 */
+    while (done < len) { ssize_t r = read(fd, (char *)dst + done, len - done); if (r <= 0) break; done += (size_t)r; }
+    if (done < len) memset((char *)dst + done, 0, len - done);
     lseek(fd, cur, SEEK_SET);
+}
+void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
+    (void)prot;
+    size_t al = (len + 0xfff) & ~(size_t)0xfff;
+
+    /* Direccion FIJA pedida (el recompilador pone TheForest.exe en su ImageBase 0x140000000).
+       En Horizon no hay MAP_FIXED; reservamos memoria del heap y la espejamos en esa direccion
+       con svcMapMemory. Si la Switch no deja esa direccion, el log da el codigo de error. */
+    if (a && (fl & 0x10 /*MAP_FIXED*/)) {
+        void *src = memalign(0x1000, al);
+        if (!src) { plog("mmap fija: sin memoria"); return (void *)-1; }
+        Result rc = svcMapMemory(a, src, al);
+        if (R_FAILED(rc)) {
+            plog("mmap fija 0x%llx (len 0x%zx): svcMapMemory rc=0x%x", (unsigned long long)(uintptr_t)a, al, rc);
+            free(src);
+            return (void *)-1;
+        }
+        memset(a, 0, al);
+        if (!(fl & 0x20)) mmap_readinto(a, len, fd, off);   /* cargar el archivo en la direccion fija */
+        plog("mmap fija 0x%llx (len 0x%zx) OK", (unsigned long long)(uintptr_t)a, al);
+        return a;
+    }
+
+    void *p = memalign(0x1000, al);
+    if (!p) return (void *)-1;
+    if ((fl & 0x20) || fd < 0) { memset(p, 0, len); return p; }   /* anonimo: memoria en blanco */
+    mmap_readinto(p, len, fd, off);   /* respaldado por archivo: reservar y leer */
     return p;
 }
 
