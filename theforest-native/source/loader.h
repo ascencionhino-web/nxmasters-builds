@@ -33,9 +33,6 @@ typedef struct {
     size_t tls_filesz, tls_memsz, tls_boff;   /* tamanos del TLS y offset del bloque desde TPIDR_EL0 */
 } SoImage;
 
-/* TLS del .so, para que compat_tls_setup arme el bloque por hilo (lo llena so_begin). */
-extern uint64_t g_tls_vaddr;
-extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
 extern void tlsdesc_resolver(void);   /* resolver estatico (tlsdesc.s) */
 
 /* Reserva, copia y relocaliza. Despues se pueden crear mas stubs (so_stub_new) y al final so_activate. 0 = bien. */

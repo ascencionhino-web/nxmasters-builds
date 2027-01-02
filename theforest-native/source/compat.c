@@ -554,34 +554,13 @@ int compat_strerror_r(int e, char *buf, size_t n) { if (n) { strncpy(buf, strerr
    TPIDR_EL0 vale 0 (libnx usa TPIDRRO_EL0), por eso fallaba con far=0x28. Cada hilo que corre codigo del juego
    necesita su propio bloque de ranuras. */
 static uint64_t g_main_tls[16];
-/* Marca en t[2] para reconocer "mis" bloques TLS (los que arma compat_tls_setup). El resolver
-   TLSDESC la usa para el camino rapido. */
-#define TLS_MAGIC 0x54465f544c53ULL   /* "TF_TLS" */
-
-extern uint64_t g_tls_vaddr; extern size_t g_tls_filesz, g_tls_memsz, g_tls_boff;
-extern uint64_t g_game_base;
-
-/* Arma un bloque TLS del modulo: ranuras bionic + copia de .tdata en +tls_boff. Devuelve el
-   puntero-de-hilo (tp); el TLS del modulo queda en tp + g_tls_boff. NULL si no hay memoria. */
-static uint8_t *tls_make_block(void) {
-    size_t boff = g_tls_boff, msz = g_tls_memsz;
-    size_t total = 128 + boff + msz + 128;
-    uint8_t *raw = calloc(1, total);
-    if (!raw) return NULL;
-    uintptr_t tp = ((uintptr_t)raw + 128 + 127) & ~(uintptr_t)127;   /* tp alineado a 128 */
-    uint64_t *t = (uint64_t *)tp;
-    t[1] = (uint64_t)compat_gettid();   /* ranura 1: id del hilo */
-    t[2] = TLS_MAGIC;                    /* marca: este tp es un bloque nuestro */
-    t[5] = compat_stack_guard;          /* ranura 5: stack guard */
-    if (g_tls_filesz)
-        memcpy((void *)(tp + boff), (void *)(uintptr_t)(g_game_base + g_tls_vaddr), g_tls_filesz);
-    return (uint8_t *)tp;
-}
+#include "tls_mod.h"
+static uint8_t *tls_make_block(void) { return tls_block_new((uint64_t)compat_gettid(), compat_stack_guard); }
 
 void compat_tls_setup(void) {
     /* Si el .so ya cargo y trae TLS propio (.tdata/.tbss), cada hilo nuestro recibe su bloque y
        TPIDR_EL0 apunta a el (el TLS del modulo queda en tp + tls_boff). */
-    if (g_tls_memsz && g_game_base) {
+    if (tls_mod_count()) {
         uint8_t *tp = tls_make_block();
         if (!tp) return;
         __asm__ volatile("msr tpidr_el0, %0" :: "r"(tp));
@@ -610,9 +589,9 @@ static Mutex g_tls_fb_mtx;
    resolver nunca tenga que reservar memoria dentro de un hilo ajeno de NVK (donde calloc puede
    fallar/reentrar). Lo llama main tras cargar el .so. */
 void compat_tls_prealloc(void) {
-    if (!g_tls_fallback && g_tls_memsz && g_game_base) {
+    if (!g_tls_fallback && tls_mod_count()) {
         g_tls_fallback = tls_make_block();
-        plog("tls respaldo pre-reservado: %p (boff=0x%zx memsz=0x%zx)", (void *)g_tls_fallback, g_tls_boff, g_tls_memsz);
+        plog("tls respaldo pre-reservado: %p (area 0x%x, %d librerias)", (void *)g_tls_fallback, TLS_AREA, tls_mod_count());
     }
 }
 uint64_t tlsdesc_resolve(const uint64_t *desc) {

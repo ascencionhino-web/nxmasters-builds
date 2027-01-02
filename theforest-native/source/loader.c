@@ -8,9 +8,8 @@
 #define UP(x, a) (((x) + (a) - 1) & ~((uint64_t)(a) - 1))
 
 static int fail(char *err, size_t n, const char *fmt, ...);
-/* TLS del .so (lo llena so_begin; lo lee compat_tls_setup al armar cada hilo). */
-uint64_t g_tls_vaddr = 0;
-size_t g_tls_filesz = 0, g_tls_memsz = 0, g_tls_boff = 0;
+#include "tls_mod.h"
+void plog(const char *fmt, ...);
 
 /* Desplazamiento de un simbolo TLS dentro del template (.tdata/.tbss). Para reloc locales (si==0) va en el addend. */
 static int tls_symoff(SoImage *so, uint32_t si, uint64_t *out, char *err, size_t errn) {
@@ -224,12 +223,11 @@ int so_begin(SoImage *so, const uint8_t *file, size_t len, SoResolver res, void 
     if (!so->symval || !so->symdone) return fail(err, errn, "sin memoria para la tabla de simbolos");
 
     /* Bloque TLS del modulo: se coloca en TPIDR_EL0 + tls_boff (despues de las ranuras bionic).
-       tls_boff multiplo del alineamiento del TLS y >= 256 para no pisar las ranuras. */
+       Cada libreria recibe su propio tls_boff (tls_mod.c): si no, DXVK pisaba el de libmain. */
     if (so->tls_memsz) {
-        if (tls_al < 16) tls_al = 16;
-        so->tls_boff = (size_t)UP(256, tls_al);
-        g_tls_vaddr = so->tls_vaddr; g_tls_filesz = so->tls_filesz;
-        g_tls_memsz = so->tls_memsz; g_tls_boff = so->tls_boff;
+        so->tls_boff = tls_mod_reserve(so->tls_memsz, (size_t)tls_al);
+        if (!so->tls_boff) return fail(err, errn, "el TLS no cabe (memsz 0x%zx, align 0x%llx)", so->tls_memsz, (unsigned long long)tls_al);
+        plog("tls: memsz=0x%zx filesz=0x%zx align=0x%llx -> tp+0x%zx", so->tls_memsz, so->tls_filesz, (unsigned long long)tls_al, so->tls_boff);
     }
 
     if (do_relr(so, relr, relrsz, err, errn)) return -1;     /* primero las relativas: no dependen de simbolos */
@@ -304,6 +302,8 @@ int so_activate(SoImage *so, char *err, size_t errn) {
     if (so->active) return 0;
     if (plat_image_activate(&so->img, so->segs, so->nsegs, err, errn)) return -1;
     so->active = 1;
+    if (so->tls_memsz && tls_mod_ready(so->tls_boff, (const void *)(uintptr_t)(so->base + so->tls_vaddr), so->tls_filesz))
+        return fail(err, errn, "demasiadas librerias con TLS");
     so->rw = NULL;
     free(so->symval); free(so->symdone);
     so->symval = NULL; so->symdone = NULL;
