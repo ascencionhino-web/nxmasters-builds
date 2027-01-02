@@ -385,6 +385,8 @@ void *compat_readdir(void *d) {
     return t_dent;
 }
 
+#include "loader.h"
+extern SoImage g_so;
 /* ---------- memoria ---------- */
 int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; *out = p; return 0; }
 static void mmap_readinto(void *dst, size_t len, int fd, long off) {
@@ -426,6 +428,23 @@ int compat_madvise(void *a, size_t n, int adv) { if (adv == 4 && mapa_dentro(a, 
 static int en_heap(uintptr_t a) {
     static u64 b, s; if (!s) { svcGetInfo(&b, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0); svcGetInfo(&s, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0); }
     return a - b < s;
+}
+extern int g_gc_tope;
+/* la memoria de C# crecio mucho: anotar que codigo la pide (mono_pmip da el nombre del metodo de C#) */
+static void gc_quien(void) {
+    static size_t sig = 48u << 20; static int veces; size_t m = g_gc_mem;
+    if (m < sig || veces >= 6) return;
+    sig = m + (32u << 20); veces++;
+    static char *(*pmip)(void *); if (!pmip) pmip = (char *(*)(void *))so_find(&g_so, "mono_pmip");
+    plog("gc: %u MB; lo pide:", (unsigned)(m >> 20));
+    const Thread *t = threadGetSelf(); uint64_t lo = (uint64_t)(uintptr_t)t->stack_mirror, hi = lo + t->stack_sz, fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+    for (int i = 0; i < 48 && fp >= lo && fp + 16 <= hi && !(fp & 7); i++) {
+        const uint64_t *f = (const uint64_t *)(uintptr_t)fp; uint64_t pc = f[1];
+        if (JIT_IN(pc)) { char *s = pmip ? pmip((void *)(uintptr_t)pc) : NULL; plog("   %s", s ? s : "(codigo x86 del juego)"); if (s) free(s); }
+        else plog("   +0x%llx", (unsigned long long)(pc - g_game_base));
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
 }
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
@@ -486,7 +505,8 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     }
     if (fd < 0 && (uintptr_t)__builtin_return_address(0) - g_game_base == 0x477e4c) {   /* GC_unix_get_mem de libmain */
         void *g = gc_nuevo(al);
-        if (g) return g;
+        if (g) { gc_quien(); return g; }
+        if (g_gc_tope) return (void *)-1;
     }
     if (al >= (8u << 20)) { static int ng; if (ng++ < 40) plog("mmap grande: %zu MB (llama +0x%llx)", al >> 20, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); }
     void *p = mapa_nuevo(al);

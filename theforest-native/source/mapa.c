@@ -61,11 +61,13 @@ int mapa_soltar(void *a, size_t n) {
 #include "log.h"
 #define GC_SPAN 0x40000000ull     /* 1 GB de direcciones; la memoria se pone de 8 en 8 MB */
 #define GC_TROZO (8u << 20)
+#define GC_TOPE (384u << 20)      /* si C# se descontrola, que falle C# y no todo el proceso */
+int g_gc_tope;
 static uintptr_t g_gb; static size_t g_gmap, g_gused; static int g_gst; static Mutex g_gm;
 size_t g_gc_mem;
 static int gc_crecer(size_t falta) {
     size_t n = (falta + GC_TROZO - 1) & ~(size_t)(GC_TROZO - 1);
-    if (g_gmap + n > GC_SPAN) { plog("gc: se acabo 1 GB de direcciones"); return 0; }
+    if (g_gmap + n > GC_TOPE) { static int k; if (k++ < 3) plog("gc: tope de %u MB (en Switchroot usa 36 MB): C# recibe OutOfMemory", (unsigned)(GC_TOPE >> 20)); g_gc_tope = 1; return 0; }
     void *src = memalign(0x1000, n);
     if (!src) { plog("gc: sin memoria para %zu MB", n >> 20); return 0; }
     memset(src, 0, n);
