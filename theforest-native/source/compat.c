@@ -378,12 +378,9 @@ void *compat_readdir(void *d) {
 int compat_posix_memalign(void **out, size_t al, size_t n) { void *p = memalign(al, n); if (!p) return ENOMEM; *out = p; return 0; }
 static void mmap_readinto(void *dst, size_t len, int fd, long off) {
     if (fd < 0) return;
-    long cur = lseek(fd, 0, SEEK_CUR);
-    lseek(fd, off, SEEK_SET);
     size_t done = 0;
-    while (done < len) { ssize_t r = read(fd, (char *)dst + done, len - done); if (r <= 0) break; done += (size_t)r; }
+    while (done < len) { long r = lector_pread(fd, (char *)dst + done, len - done, off + (long)done); if (r <= 0) break; done += (size_t)r; }
     if (done < len) memset((char *)dst + done, 0, len - done);
-    lseek(fd, cur, SEEK_SET);
 }
 /* Tramos mapeados como memoria de codigo (el PE en 0x140000000 y demas). compat_mprotect
    solo cambia permisos dentro de estos; fuera, finge exito como en Android. */
@@ -410,6 +407,14 @@ static void dump_regions_once(void) {
              (unsigned long long)(base + size));
     }
 }
+void *mapa_nuevo(size_t n); int mapa_dentro(const void *a, size_t n), mapa_soltar(void *a, size_t n); extern size_t g_map_live;   /* mapa.c */
+int compat_munmap(void *a, size_t n) { return mapa_soltar(a, n); }
+/* MADV_DONTNEED: quien lo pide espera leer ceros despues (VirtualFree MEM_DECOMMIT) */
+int compat_madvise(void *a, size_t n, int adv) { if (adv == 4 && mapa_dentro(a, n)) memset(a, 0, n); return 0; }
+static int en_heap(uintptr_t a) {
+    static u64 b, s; if (!s) { svcGetInfo(&b, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0); svcGetInfo(&s, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0); }
+    return a - b < s;
+}
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
     if (prot & 4) { static int nx; if (nx < 24) { nx++; plog("mmap EJECUTABLE: pista 0x%llx len 0x%zx prot=%d flags=0x%x fd=%d (llama +0x%llx)",
@@ -422,7 +427,7 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
        svcMapPhysicalMemory, pero SOLO dentro de la region 'alias'. Volcamos las regiones al log
        e intentamos svcMapPhysicalMemory; si la direccion no esta en alias, caemos al heap y el
        log dice las regiones para pivotar. */
-    if (a && (uintptr_t)a < 0x200000000ull) {   /* solo las fijas del mod; el GC de Mono da pistas del heap que da igual cumplir */
+    if (a && (uintptr_t)a < 0x200000000ull && !en_heap((uintptr_t)a)) {   /* solo las fijas del mod; el GC de Mono da pistas del heap que da igual cumplir */
         dump_regions_once();
         u64 aslr_b = 0, aslr_s = 0;
         svcGetInfo(&aslr_b, 12, CUR_PROCESS_HANDLE, 0);   /* AslrRegionAddress */
@@ -462,9 +467,15 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
         /* cae al heap normal abajo */
     }
 
-    void *p = memalign(0x1000, al);
-    if (!p) return (void *)-1;
-    if ((fl & 0x20) || fd < 0) { memset(p, 0, len); return p; }   /* anonimo: memoria en blanco */
+    if ((fl & 0x10) && a && mapa_dentro(a, al)) {   /* MAP_FIXED sobre memoria que ya es suya: se queda ahi, en blanco */
+        memset(a, 0, al);
+        if (!(fl & 0x20) && fd >= 0) mmap_readinto(a, len, fd, off);
+        return a;
+    }
+    if (al >= (8u << 20)) { static int ng; if (ng++ < 40) plog("mmap grande: %zu MB (llama +0x%llx)", al >> 20, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); }
+    void *p = mapa_nuevo(al);
+    if (!p) { static int nf; if (nf++ < 10) plog("mmap: sin memoria para %zu KB", al >> 10); return (void *)-1; }
+    if ((fl & 0x20) || fd < 0) return p;   /* anonimo: memoria en blanco */
     mmap_readinto(p, len, fd, off);   /* respaldado por archivo: reservar y leer */
     return p;
 }
@@ -896,7 +907,7 @@ int compat_pthread_once(int *o, void (*f)(void)) {
 }
 
 /* hilos: pthread_t es un puntero a ThRec */
-typedef struct ThRec { Thread t; void *(*fn)(void *); void *arg; void *ret; int detached, started; } ThRec;
+typedef struct ThRec { Thread t; void *(*fn)(void *); void *arg; void *ret; int detached, started, fin; } ThRec;
 static ThRec g_main_rec;
 static __thread ThRec *t_self;
 /* hilos vivos, para ver donde esta cada uno si el juego se queda esperando */
@@ -1004,6 +1015,24 @@ void compat_dump_loadloop(uint64_t base, uint64_t size) {
     plog("%s", b);
 }
 
+/* Hilos sueltos (detach) ya terminados: su pila se devuelve al crear el siguiente hilo */
+static ThRec *g_dead[256]; static int g_ndead; static Mutex g_dead_mtx;
+static void muerto(ThRec *r, int termino) {
+    mutexLock(&g_dead_mtx);
+    if (termino) r->fin = 1; else r->detached = 1;
+    if (r->fin && r->detached && g_ndead < 256) g_dead[g_ndead++] = r;
+    mutexUnlock(&g_dead_mtx);
+}
+static void recoger_muertos(void) {
+    mutexLock(&g_dead_mtx);
+    for (int i = 0; i < g_ndead; ) {
+        ThRec *r = g_dead[i];
+        if (R_FAILED(waitSingleHandle(r->t.handle, 0))) { i++; continue; }   /* todavia saliendo */
+        g_dead[i] = g_dead[--g_ndead];
+        threadWaitForExit(&r->t); threadClose(&r->t); free(r);
+    }
+    mutexUnlock(&g_dead_mtx);
+}
 static void th_entry(void *p) {
     ThRec *r = p; t_self = r; compat_tls_setup();
     live_set(r, 1);
@@ -1014,6 +1043,7 @@ static void th_entry(void *p) {
     r->ret = r->fn(r->arg);
     live_set(r, 0);
     if (lg) plog("hilo del juego termino: %p", (void *)r->fn);
+    muerto(r, 1);
 }
 
 /* pthread_attr_t de bionic arm64 (64 bytes): flags u32 @0, stack_base @8, stack_size @16 */
@@ -1034,7 +1064,11 @@ int compat_pthread_create(unsigned long *out, const void *a, void *(*fn)(void *)
     /* Las pilas de libnx salen del mismo heap que malloc: si un hilo del juego se pasa de su pila, pisa memoria
        de malloc sin avisar. Minimo 4 MB (Android da 1 MB, pero su pila tiene pagina de guarda y la de libnx no). */
     if (stack < (4u << 20)) stack = 4u << 20;
+    /* El mod pide 512 MB para el hilo principal y 64 MB para cada hilo de Windows: en Android solo ocupan lo que se usa,
+       aqui se apartan completos (1.5 GB). */
+    if (stack >= (512u << 20)) stack = 32u << 20; else if (stack > (4u << 20)) stack = stack >= (64u << 20) ? 4u << 20 : stack < (16u << 20) ? stack : 16u << 20;
     stack = (stack + 0xfff) & ~(size_t)0xfff;
+    recoger_muertos();
     ThRec *r = calloc(1, sizeof *r);
     if (!r) return EAGAIN;
     r->fn = fn; r->arg = arg; r->detached = det;
@@ -1057,7 +1091,7 @@ int compat_pthread_join(unsigned long th, void **ret) {
     free(r);
     return 0;
 }
-int compat_pthread_detach(unsigned long th) { ThRec *r = (ThRec *)(uintptr_t)th; if (r) r->detached = 1; return 0; }
+int compat_pthread_detach(unsigned long th) { ThRec *r = (ThRec *)(uintptr_t)th; if (r && r != &g_main_rec) muerto(r, 0); return 0; }
 unsigned long compat_pthread_self(void) {
     if (t_self) return (unsigned long)(uintptr_t)t_self;
     if (!g_main_rec.started) { g_main_rec.t = *threadGetSelf(); g_main_rec.started = 1; }   /* hilo que no creo el juego */
@@ -1092,6 +1126,7 @@ int compat_pthread_kill(unsigned long th, int sig) {
     ThRec *r = (ThRec *)(uintptr_t)th;
     if (sig != GC_SIG_SUSPEND && sig != GC_SIG_RESTART) return 0;
     if (!r || r == t_self) return 0;
+    { int vivo = 0; for (int i = 0; i < MAXLIVE; i++) if (g_live[i] == r) { vivo = 1; break; } if (!vivo) return 3; }   /* ESRCH; sin candado: un hilo pausado podria tenerlo */
     static GcThread *(*lookup)(unsigned long);
     static uint64_t *stop_count; static void *ack;
     if (!lookup) {
@@ -1183,7 +1218,7 @@ void compat_cpu_report(void) {
     mutexUnlock(&g_live_mtx);
     u64 dt = now - lt; memset(prev, 0, sizeof prev); memcpy(prev, cur, sizeof cur[0] * (size_t)nc);
     if (lt) {
-        char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos |", nh);
+        char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos, mmap %u MB |", nh, (unsigned)(g_map_live >> 20));
         for (int i = 0; i < 3 && top[i]; i++) { nombre(a, sizeof a, tf[i]); k += snprintf(b + k, sizeof b - (size_t)k, " %s %u%%", top[i] == &g_sdl_rec ? "PRINCIPAL" : a, (unsigned)(tv[i] * 100 / dt)); }
         plog("%s | lecturas %lu (a la SD %lu, %lu MB, %lu ms) | escrituras emuladas %u", b, g_rd_calls, g_rd_sd, g_rd_bytes >> 20, g_rd_ns / 1000000, g_jit_stores);
         for (int q = 0; q < 2; q++) for (int i = 0; i < nm[q]; i += q ? 2 : 4) {

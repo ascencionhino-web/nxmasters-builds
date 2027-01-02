@@ -204,6 +204,9 @@ static int load_so(void) {
     plog("imports: %zu reales, %zu sin implementar (stubs), %zu debiles a 0", g_so.n_import_real, g_so.n_import_stub, g_so.n_weak0);
     if (jni_prepare(&g_so)) return -1;
     { extern uint64_t g_game_base; g_game_base = g_so.base; }
+    /* pila x86 de cada hilo: 16 MB -> 2 MB (el juego en Windows usa 1 MB); la Switch la aparta completa */
+    { int a = so_patch_word(&g_so, 0x9541c4, 0x52A02001u, 0x52A00401u), b = so_patch_word(&g_so, 0x9541f8, 0x52A02008u, 0x52A00408u);
+      plog("pila x86 de 2 MB: %s", a == 1 && b == 1 ? "lista" : "no coincide"); }
     { extern void linux_svc_entry(void); int k = so_patch_svc(&g_so, (void *)linux_svc_entry);
       plog("llamadas directas al sistema (svc) redirigidas: %d", k); if (k < 0) return -1; }
 #if 0  /* parches especificos de Payback3 (offsets de ese juego): no aplican a The Forest */
