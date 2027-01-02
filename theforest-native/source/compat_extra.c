@@ -83,3 +83,16 @@ int   compat_openat(int dirfd, const char *path, int flags, int mode) {
 }
 static void *g_dxvk_gipa;
 void compat_dxvkAndroidSetInstanceProcAddr(void *pfn) { g_dxvk_gipa = pfn; }   /* el puente ya enruta Vulkan; solo lo guardamos */
+
+/* readlink: en la Switch no hay /proc. DXVK lee /proc/self/exe para saber su ruta y usa el
+   resultado como tamano de un std::string; si devolvemos -1 construye un texto gigante y truena.
+   Le damos una ruta valida para esa; las demas no existen. */
+ssize_t compat_readlink(const char *path, char *buf, size_t sz) {
+    if (path && strstr(path, "/proc/self/exe")) {
+        const char *p = "/switch/theforest-native/TheForest-NX-native.nro";
+        size_t n = strlen(p); if (n > sz) n = sz;
+        memcpy(buf, p, n);   /* readlink NO pone el \0 */
+        return (ssize_t)n;
+    }
+    return -1;
+}
