@@ -56,6 +56,20 @@ static const u64 BT[15] = { HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, H
     HidNpadButton_StickL, HidNpadButton_StickR, HidNpadButton_L, HidNpadButton_R, HidNpadButton_Up, HidNpadButton_Down, HidNpadButton_Left, HidNpadButton_Right };
 static const u64 BP[4] = { HidNpadButton_B, HidNpadButton_A, HidNpadButton_Y, HidNpadButton_X };
 static int clamp16(int v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
+/* Una palanca gastada no vuelve al centro. En los menus el mod mueve un raton con la derecha desde el 7.6 %: con la palanca
+   apenas corrida el raton camina solo y el menu suelta lo que estaba marcado. Zona muerta del 20 %, y de ahi sube desde 0. */
+#define ZONA 6550
+static HidAnalogStickState palanca(const PadState *pad, int i) {
+    HidAnalogStickState s = padGetStickPos(pad, i);
+    int ax = s.x < 0 ? -s.x : s.x, ay = s.y < 0 ? -s.y : s.y; float m = __builtin_sqrtf((float)ax * ax + (float)ay * ay);
+    static u64 quieta[2]; static int veces;
+    if (m < 2500.f || m > ZONA) quieta[i] = 0;
+    else if (!quieta[i]) quieta[i] = armGetSystemTick();
+    else if (veces < 6 && armTicksToNs(armGetSystemTick() - quieta[i]) > 1500000000ull) { veces++; quieta[i] = 0; plog("[sdl] la palanca %s no vuelve al centro: %d, %d", i ? "derecha" : "izquierda", s.x, s.y); }
+    if (m <= ZONA) { s.x = s.y = 0; return s; }
+    float k = (m - ZONA) / (32767.f - ZONA); if (k > 1.f) k = 1.f;
+    k *= 32767.f / m; s.x = (int)(s.x * k); s.y = (int)(s.y * k); return s;
+}
 static void leer_control(void) {
     static PadState pad; static int listo; static uint8_t antes[15]; static int eje[6]; static u64 desde[15];
     if (!listo) { padInitializeDefault(&pad); hidInitializeTouchScreen(); Ev *e = ev_new(EV_ADDED); if (e) e->g.which = 1; listo = 1; plog("[sdl] control conectado"); }
@@ -72,7 +86,7 @@ static void leer_control(void) {
         e->g.which = 1; e->g.code = (uint8_t)i; e->g.down = d; antes[i] = d; if (d) desde[i] = ya;
         static int n; if (d && n++ < 6) plog("[sdl] boton %d", i);
     }
-    HidAnalogStickState l = padGetStickPos(&pad, 0), r = padGetStickPos(&pad, 1);
+    HidAnalogStickState l = palanca(&pad, 0), r = palanca(&pad, 1);
     int v[6] = { clamp16(l.x), clamp16(-l.y), clamp16(r.x), clamp16(-r.y), h & HidNpadButton_ZL ? 32767 : 0, h & HidNpadButton_ZR ? 32767 : 0 };   /* SDL: y positiva hacia abajo */
     for (int i = 0; i < 6; i++) {
         int dif = v[i] - eje[i]; if (dif < 0) dif = -dif;

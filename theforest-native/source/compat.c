@@ -46,13 +46,28 @@ static void limpiar(char *s) {
     if (w == r) *w++ = '/';
     *w = 0;
 }
+/* La SD no deja crear algunos nombres (ruso, chino...): el juego desempaca ahi sus idiomas y uno que fallaba los tiraba todos.
+   Si el nombre tiene letras raras y no existe tal cual, se usa con %XX; compat_readdir lo devuelve como era. */
+static void raros(char *s, size_t n) {
+    const char *c = s; while (*c && !(*c & 0x80)) c++;
+    struct stat st; if (!*c || !stat(s, &st)) return;
+    char v[512]; size_t k = 0;
+    for (c = s; *c; c++) { if (k + 4 > sizeof v) return; if (*c & 0x80) k += (size_t)snprintf(v + k, 4, "%%%02X", (unsigned char)*c); else v[k++] = *c; }
+    if (k >= n) return;
+    memcpy(s, v, k); s[k] = 0;
+}
+static void raros_leer(char *s) {
+    char *w = s; unsigned x;
+    for (; *s; s++) if (*s == '%' && ((s[1] >= '8' && s[1] <= '9') || (s[1] >= 'A' && s[1] <= 'F')) && s[2] && sscanf(s + 1, "%2x", &x) == 1) { *w++ = (char)x; s += 2; } else *w++ = *s;
+    *w = 0;
+}
 static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
     const char *r = out, *q = p;
     /* C# le pega la carpeta actual a las rutas de Windows: ".../files/game/C:/Game/lang/version.txt" */
     for (const char *k = p; (k = strchr(k, ':')); k++)
-        if (k - p >= 2 && (k[-1] | 32) == 'c' && (k[-2] == '/' || k[-2] == '\\') && (k[1] == '/' || k[1] == '\\')) { q = p = k - 1; break; }
+        if (k - p >= 2 && (k[-1] | 32) == 'c' && (k[-2] == '/' || k[-2] == '\\') && (k[1] == '/' || k[1] == '\\')) q = p = k - 1;   /* la ultima: a veces viene dos veces */
     const char *m = strstr(p, "theforest/files");     /* .../ch.plum.theforest/files/<resto> */
     while (*q == '/') q++;
     if (m) snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1));
@@ -67,6 +82,7 @@ static const char *fixpath(const char *p, char *out, size_t n) {
     else if (p[0] == '/') snprintf(out, n, ROOT "%s", p);
     else snprintf(out, n, ROOT "%s/%s", g_cwd[1] ? g_cwd : "", p);
     if (strstr(out, "/.") || strstr(out, "//")) limpiar(out);
+    raros(out, n);
     static int nlog; if (nlog < 6 && strstr(p, "TheForest")) { nlog++; plog("fixpath: '%s' -> '%s'", p, r); }   /* cada linea es una escritura en la SD */
     return r;
 }
@@ -446,16 +462,24 @@ int compat_fstat(int fd, void *out) {
 int compat_access(const char *p, int mode) { (void)mode; FIX(p); struct stat s; return stat(p, &s) ? -1 : 0; }
 int compat_lstat(const char *p, void *out) { return compat_stat(p, out); }
 
-void *compat_opendir(const char *p) { FIX(p); compat_wcache_flush_all(); return opendir(p); }
+static __thread char t_dir[512]; static __thread DIR *t_dird;
+void *compat_opendir(const char *p) { FIX(p); compat_wcache_flush_all(); DIR *d = opendir(p); t_dird = d; snprintf(t_dir, sizeof t_dir, "%s", p); return d; }
 static __thread uint8_t t_dent[280];
 void *compat_readdir(void *d) {
-    struct dirent *e = readdir((DIR *)d);
-    if (!e) return NULL;
+    struct dirent *e;
+    for (;;) {
+        if (!(e = readdir((DIR *)d))) return NULL;
+        const char *c = e->d_name; while (*c && !(*c & 0x80)) c++;
+        if (!*c || d != t_dird) break;
+        char v[800]; struct stat st; snprintf(v, sizeof v, "%s/%s", t_dir, e->d_name);
+        if (!stat(v, &st)) break;   /* se lista pero no se puede abrir: se salta (su copia con %XX si sale) */
+    }
     memset(t_dent, 0, sizeof t_dent);
     uint16_t rl = sizeof t_dent;
     t_dent[18] = (e->d_type == DT_DIR) ? 4 : 8;
     memcpy(t_dent + 16, &rl, 2);
     strncpy((char *)t_dent + 19, e->d_name, 255);
+    raros_leer((char *)t_dent + 19);
     return t_dent;
 }
 
@@ -504,22 +528,8 @@ static int en_heap(uintptr_t a) {
     return a - b < s;
 }
 extern int g_gc_tope;
-/* la memoria de C# crecio mucho: anotar que codigo la pide (mono_pmip da el nombre del metodo de C#) */
-static void gc_quien(void) {
-    static size_t sig = 48u << 20; static int veces; size_t m = g_gc_mem;
-    if (m < sig || veces >= 6) return;
-    sig = m + (32u << 20); veces++;
-    static char *(*pmip)(void *); if (!pmip) pmip = (char *(*)(void *))so_find(&g_so, "mono_pmip");
-    plog("gc: %u MB; lo pide:", (unsigned)(m >> 20));
-    const Thread *t = threadGetSelf(); uint64_t lo = (uint64_t)(uintptr_t)t->stack_mirror, hi = lo + t->stack_sz, fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-    for (int i = 0; i < 48 && fp >= lo && fp + 16 <= hi && !(fp & 7); i++) {
-        const uint64_t *f = (const uint64_t *)(uintptr_t)fp; uint64_t pc = f[1];
-        if (JIT_IN(pc)) { char *s = pmip ? pmip((void *)(uintptr_t)pc) : NULL; plog("   %s", s ? s : "(codigo x86 del juego)"); if (s) free(s); }
-        else plog("   +0x%llx", (unsigned long long)(pc - g_game_base));
-        if (f[0] <= fp) break;
-        fp = f[0];
-    }
-}
+/* (aqui habia un medidor que pedia a Mono el nombre de los metodos con el candado del GC tomado: si otro hilo tenia el
+   candado de Mono y esperaba al GC, los dos se quedaban trabados para siempre al cargar el mundo. No llamar a Mono desde aqui.) */
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
     if (prot & 4) { static int nx; if (nx < 24) { nx++; plog("mmap EJECUTABLE: pista 0x%llx len 0x%zx prot=%d flags=0x%x fd=%d (llama +0x%llx)",
@@ -579,7 +589,7 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     }
     if (fd < 0 && (uintptr_t)__builtin_return_address(0) - g_game_base == 0x477e4c) {   /* GC_unix_get_mem de libmain */
         void *g = gc_nuevo(al);
-        if (g) { gc_quien(); return g; }
+        if (g) return g;
         if (g_gc_tope) return (void *)-1;
     }
     if (al >= (8u << 20)) { static int ng; if (ng++ < 40) plog("mmap grande: %zu MB (llama +0x%llx)", al >> 20, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); }
@@ -1338,7 +1348,8 @@ void compat_cpu_report(void) {
         for (int k = 0; k < 3; k++) if (d > tv[k]) { for (int j = 2; j > k; j--) { tv[j] = tv[j - 1]; top[j] = top[j - 1]; tf[j] = tf[j - 1]; } tv[k] = d; top[k] = r; tf[k] = fn; break; }
     }
     int nm[2] = { 0, 0 };                                    /* 0: el que mas gasta; 1: el principal, si es otro */
-    ThRec *quien[2] = { top[0], top[0] == &g_sdl_rec || !g_sdl_rec.started ? NULL : &g_sdl_rec };
+    ThRec *quien[2] = { top[0], NULL };
+    for (int i = 0; i < MAXLIVE; i++) if (g_live[i] && g_live[i] != top[0] && (uint64_t)(uintptr_t)g_live[i]->fn == g_game_base + 0x95188c) quien[1] = g_live[i];
     for (int q = 0; q < 2; q++) for (int i = 0; quien[q] && i < (q ? 4 : 20); i++) { if (muestra(quien[q], &ms[q * 20 + nm[q]])) nm[q]++; svcSleepThread(3000000); }
     mutexUnlock(&g_live_mtx);
     u64 dt = now - lt; memset(prev, 0, sizeof prev); memcpy(prev, cur, sizeof cur[0] * (size_t)nc);
