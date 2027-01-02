@@ -1550,6 +1550,7 @@ static int32_t dx_vkQueuePresentKHR(void *q, const void *info) {
     if (k == 1) plog("vk: PRIMER CUADRO a la pantalla");
     if (k == 60) present_capture(q, info, "captura_60");      /* fotos para saber que se ve sin depender de una foto a mano */
     if (k == 1200) present_capture(q, info, "captura_1200");
+    if (k == 1260) present_capture(q, info, "captura_1260");   /* 2 s despues: se ve si el fondo se mueve */
     rmutexLock(&g_gpu_lock);
     int32_t r = f(q, info);
     rmutexUnlock(&g_gpu_lock);

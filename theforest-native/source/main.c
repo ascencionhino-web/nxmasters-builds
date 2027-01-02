@@ -275,6 +275,7 @@ static void opciones(void) {
         "# shaders: off (espera a cada uno), async, gpl_async\nTF_DXVK_ASYNC=off\n"
         "# hilos para compilar shaders, 1 a 6\nHP_DXVK_ASYNC_THREADS=4\n"
         "# limite de cuadros por segundo (0 = sin limite)\nHP_FPS_CAP=30\n"
+        "# botones: letra (A es A) o posicion (como un control de Xbox)\nBOTONES=letra\n"
         "# contador de FPS en pantalla (vacio = apagado)\nDXVK_HUD=fps\n";
     FILE *f = fopen(DIR_ "/opciones.txt", "r");
     if (!f) { f = fopen(DIR_ "/opciones.txt", "w"); if (f) { fputs(def, f); fclose(f); } f = fopen(DIR_ "/opciones.txt", "r"); }
@@ -286,6 +287,7 @@ static void opciones(void) {
         if (l[0] == '#' || !v) continue;
         *v++ = 0;
         if (!strcmp(l, "RESOLUCION")) { int w, h; if (sscanf(v, "%dx%d", &w, &h) == 2 && w >= 320 && w <= 1920 && h >= 180 && h <= 1080) { g_res_w = w; g_res_h = h; } }
+        else if (!strcmp(l, "BOTONES")) { extern int g_botones_xbox; g_botones_xbox = !strcmp(v, "posicion"); }
         else if (*v) setenv(l, v, 1); else unsetenv(l);
         plog("opcion %s=%s", l, v);
     }
