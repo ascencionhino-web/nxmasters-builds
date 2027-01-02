@@ -36,7 +36,7 @@ static const char *fixpath(const char *p, char *out, size_t n) {
     if (m) { snprintf(out, n, GAMEROOT "%s", m + (sizeof "theforest/files" - 1)); r = out; }
     else if (p[0] == '/') { snprintf(out, n, ROOT "%s", p); r = out; }
     else { snprintf(out, n, ROOT "/%s", p); r = out; }
-    if (strstr(p, "TheForest") || strstr(p, ".exe")) plog("fixpath: '%s' -> '%s'", p, r);
+    static int nlog; if (nlog < 6 && strstr(p, "TheForest")) { nlog++; plog("fixpath: '%s' -> '%s'", p, r); }   /* cada linea es una escritura en la SD */
     return r;
 }
 #define FIX(p) char _fp[512]; p = fixpath(p, _fp, sizeof _fp)
@@ -1138,6 +1138,7 @@ void compat_proc_files(void) {
     put_file("/proc/stat", b, (size_t)n);
     n = snprintf(b, sizeof b, "MemTotal: 3400000 kB\nMemFree: 1500000 kB\nMemAvailable: 1500000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n");
     put_file("/proc/meminfo", b, (size_t)n);
+    put_file("/dev/null", "", 0);
     size_t rn = 256 * 1024; void *r = malloc(rn);
     if (r) { randomGet(r, rn); put_file("/dev/urandom", r, rn); put_file("/dev/random", r, rn); free(r); }
 }

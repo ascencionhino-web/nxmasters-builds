@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <switch.h>
+#include <malloc.h>
 #include "guard.h"
 #include "imports.h"
 #include "jni_fake.h"
@@ -266,13 +267,13 @@ int main(void) {
     creditos();
     consoleInit(NULL);
     /* lo que Mesa/NVK escriba (errores de la GPU, fallos de memoria de la GPU) va a su propio archivo */
-    freopen("sdmc:/switch/payback3/mesa_log.txt", "w", stderr);
+    freopen("sdmc:/switch/theforest-native/mesa_log.txt", "w", stderr);
     if (stderr) setvbuf(stderr, NULL, _IOFBF, 64 * 1024);   /* se vacia cada 10 s y al pararse */
     /* NVK_DEBUG=vm: NVK anota cada rango de direcciones de la GPU que reserva, mapea y libera. La GPU se pierde por
        "mmu fault" en una direccion (0.21: ..ceb76000, 0.22: ..c2c6a000) y con esta lista se ve de quien era. */
     /* 0.26: otra vez encendido. La 0.25 volvio a perder la GPU (mmu fault en ..c7a78000) con la liberacion aplazada
        puesta; si pasa de nuevo, esta lista dice si esa direccion era memoria ya liberada o es otra cosa. */
-    setenv("NVK_DEBUG", "vm", 1);
+    /* apagado en The Forest: anota cada reserva en la SD; encender solo si se pierde la GPU */
     setenv("DXVK_HUD", "fps", 1);   /* contador de FPS de DXVK en pantalla (como en Android) */
     /* (sin MESA_LOG_FILE: Mesa abria el mismo archivo otra vez y se pisaban; sus errores van a stderr = este archivo)
        Las mejoras experimentales de NVK hechas para FH2/prototype2 (dibujo por partes, set 4 por diferencias) se
@@ -301,6 +302,14 @@ int main(void) {
         else {
             /* el juego corre en su propio hilo (SDL_main); aqui solo mantenemos vivo el applet */
             svcSleepThread(16000000);
+            static int vueltas;
+            if (++vueltas % 600 == 0) {   /* cada ~10 s */
+                extern void vk_dx_report(void), vk_cache_tick(void); extern unsigned g_gc_stops;
+                u64 tot = 0, usa = 0; svcGetInfo(&tot, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0); svcGetInfo(&usa, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+                struct mallinfo mi = mallinfo();
+                plog("estado: heap %u MB en uso de %llu MB del proceso, %u paradas del GC", (unsigned)((size_t)mi.uordblks >> 20), (unsigned long long)(tot >> 20), g_gc_stops);
+                vk_dx_report(); vk_cache_tick(); (void)usa;
+            }
         }
     }
     { extern void compat_wcache_flush_all(void); compat_wcache_flush_all(); }   /* guardados pendientes a la SD */

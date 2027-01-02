@@ -24,6 +24,7 @@ static const char *k_vk[] = {
 #define NVK ((int)(sizeof k_vk / sizeof k_vk[0]))
 void *g_vk_real[NVK];
 static void *g_instance, *g_device;
+static void *g_insts[8];   /* instancias vivas */
 static Mutex g_vk_mtx;
 
 /* ---- estructuras de Vulkan (64 bits), solo los campos que se tocan ---- */
@@ -35,6 +36,30 @@ typedef struct { char name[256]; uint32_t ver; } VkExtProp;
 typedef struct { int32_t sType; const void *pNext; uint32_t flags; void *window; } VkViSurfCI;
 
 static PFN real(void *inst, const char *n) { return vkGetInstanceProcAddr(inst, n); }
+/* Funciones que usa el puente por su cuenta, guardadas la primera vez (n siempre es un texto fijo del codigo: su direccion
+   sirve de clave). NVK devuelve funciones generales, validas para cualquier instancia o dispositivo. Antes se pedian a
+   g_instance en cada llamada: DXVK crea una 2a instancia y la cierra, g_instance quedaba apuntando a la cerrada y
+   vkAllocateMemory salia NULL (salto a 0). Ademas era una busqueda por nombre en cada dibujo. */
+static PFN real_c(const char *n) {
+    static struct { const char *k; PFN f; } tab[1024];
+    unsigned h = (unsigned)(((uintptr_t)n >> 3) * 2654435761u) >> 22;
+    for (unsigned i = 0; i < 1024; i++) {
+        unsigned j = (h + i) & 1023;
+        const char *k = __atomic_load_n(&tab[j].k, __ATOMIC_ACQUIRE);
+        if (k == n) return tab[j].f;
+        if (!k) break;
+    }
+    static Mutex m;
+    mutexLock(&m);
+    PFN f = g_instance ? real(g_instance, n) : NULL;
+    if (f) for (unsigned i = 0; i < 1024; i++) {
+        unsigned j = (h + i) & 1023;
+        if (tab[j].k == n) break;
+        if (!tab[j].k) { tab[j].f = f; __atomic_store_n(&tab[j].k, n, __ATOMIC_RELEASE); break; }
+    }
+    mutexUnlock(&m);
+    return f;
+}
 
 /* Mensajes de error de NVK (por que se pierde la GPU: tipo de error del canal, fallo de memoria, etc.). En Mesa de
    produccion solo salen si hay un "messenger" de VK_EXT_debug_utils registrado. */
@@ -83,8 +108,20 @@ static int32_t my_vkCreateInstance(const VkInstCI *ci, const void *alloc, void *
     int32_t (*f)(const VkInstCI *, const void *, void **) = (void *)real(NULL, "vkCreateInstance");
     int32_t r = f ? f(&c, alloc, out) : -7;
     plog("vk: vkCreateInstance -> %d%s", r, r == 0 ? " (NVK listo)" : "");
-    if (r == 0) { g_instance = *out; if (has_dbg) dbg_install(g_instance); }
+    if (r == 0) {
+        for (int i = 0; i < 8; i++) if (!g_insts[i]) { g_insts[i] = *out; break; }
+        if (!g_instance) g_instance = *out;
+        if (has_dbg) dbg_install(*out);
+    }
     return r;
+}
+static void my_vkDestroyInstance(void *inst, const void *alloc) {
+    if (!inst) return;
+    void (*f)(void *, const void *) = (void *)real(inst, "vkDestroyInstance");
+    for (int i = 0; i < 8; i++) if (g_insts[i] == inst) g_insts[i] = NULL;
+    if (g_instance == inst) { g_instance = NULL; for (int i = 0; i < 8; i++) if (g_insts[i]) { g_instance = g_insts[i]; break; } }
+    plog("vk: el juego cierra la instancia %p, queda en uso %p", inst, g_instance);
+    if (f) f(inst, alloc);
 }
 
 extern volatile int g_console_off_req, g_console_off_done;
@@ -103,7 +140,7 @@ static int32_t my_vkCreateAndroidSurfaceKHR(void *inst, const void *info, const 
 static void *g_physdev_for_mem;
 static int32_t my_vkCreateDevice(void *phys, const VkDevCI *ci, const void *alloc, void **out) {
     g_physdev_for_mem = phys;
-    int32_t (*en)(void *, const char *, uint32_t *, VkExtProp *) = (void *)real(g_instance, "vkEnumerateDeviceExtensionProperties");
+    int32_t (*en)(void *, const char *, uint32_t *, VkExtProp *) = (void *)real_c("vkEnumerateDeviceExtensionProperties");
     uint32_t have = 0; VkExtProp *props = NULL;
     if (en && en(phys, NULL, &have, NULL) == 0 && have) { props = calloc(have, sizeof *props); en(phys, NULL, &have, props); }
     const char *ext[64]; uint32_t n = 0;
@@ -119,7 +156,7 @@ static int32_t my_vkCreateDevice(void *phys, const VkDevCI *ci, const void *allo
     /* robustBufferAccess: los drivers de Android (Adreno/Mali) devuelven 0 al leer fuera de un buffer; en NVK eso es
        un fallo de memoria de la GPU -> canal caido -> VK_ERROR_DEVICE_LOST (0.16 y 0.19). Se activa si NVK lo tiene. */
     static uint32_t feats[55];
-    void (*gf)(void *, uint32_t *) = (void *)real(g_instance, "vkGetPhysicalDeviceFeatures");
+    void (*gf)(void *, uint32_t *) = (void *)real_c("vkGetPhysicalDeviceFeatures");
     uint32_t sup[55] = {0};
     if (gf) gf(phys, sup);
     int has_f2 = 0;
@@ -131,7 +168,7 @@ static int32_t my_vkCreateDevice(void *phys, const VkDevCI *ci, const void *allo
         c.features = feats;
         plog("vk: robustBufferAccess activado (lecturas fuera de un buffer devuelven 0, como en Android)");
     } else plog("vk: robustBufferAccess no: NVK %s, Features2 %d", sup[0] ? "si" : "no", has_f2);
-    int32_t (*f)(void *, const VkDevCI *, const void *, void **) = (void *)real(g_instance, "vkCreateDevice");
+    int32_t (*f)(void *, const VkDevCI *, const void *, void **) = (void *)real_c("vkCreateDevice");
     int32_t r = f(phys, &c, alloc, out);
     plog("vk: vkCreateDevice -> %d", r);
     if (r == 0) g_device = *out;
@@ -146,7 +183,7 @@ typedef struct { int32_t format, colorSpace; } VkSurfFmt;
 static int srgb_to_unorm(int f) { return f == 43 ? 37 : f == 50 ? 44 : f == 57 ? 51 : 0; }
 static int unorm_to_srgb(int f) { return f == 37 ? 43 : f == 44 ? 50 : f == 51 ? 57 : 0; }
 static int32_t my_vkGetPhysicalDeviceSurfaceFormatsKHR(void *phys, uint64_t surf, uint32_t *count, VkSurfFmt *out) {
-    int32_t (*f)(void *, uint64_t, uint32_t *, VkSurfFmt *) = (void *)real(g_instance, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    int32_t (*f)(void *, uint64_t, uint32_t *, VkSurfFmt *) = (void *)real_c("vkGetPhysicalDeviceSurfaceFormatsKHR");
     uint32_t n = 0;
     int32_t r = f(phys, surf, &n, NULL);
     if (r != 0) return r;
@@ -179,7 +216,7 @@ static uint64_t g_swap_imgs[16]; static uint32_t g_nswap;
 static uint64_t g_swap_real[16], g_own_mem[16]; static int g_own; static uint32_t g_swap_game_usage;
 static int own_create(void *dev, uint32_t n);
 static int32_t my_vkCreateSwapchainKHR(void *dev, const VkSwapCI *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const VkSwapCI *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateSwapchainKHR");
+    int32_t (*f)(void *, const VkSwapCI *, const void *, uint64_t *) = (void *)real_c("vkCreateSwapchainKHR");
     plog("vk: cadena de imagenes %ux%u formato %d, %u imagenes, transform %d, alpha %d, presente %d", ci->w, ci->h, ci->format,
          ci->minImages, ci->transform, ci->alpha, ci->present);
     VkSwapCI c0 = *ci; c0.usage |= 0x3;   /* TRANSFER_SRC (captura) y TRANSFER_DST (0.37: reponer el ultimo cuadro bueno) */
@@ -198,7 +235,7 @@ static int32_t my_vkCreateSwapchainKHR(void *dev, const VkSwapCI *ci, const void
     return r;
 }
 static int32_t my_vkGetSwapchainImagesKHR(void *dev, uint64_t sc, uint32_t *count, uint64_t *imgs) {
-    int32_t (*f)(void *, uint64_t, uint32_t *, uint64_t *) = (void *)real(g_instance, "vkGetSwapchainImagesKHR");
+    int32_t (*f)(void *, uint64_t, uint32_t *, uint64_t *) = (void *)real_c("vkGetSwapchainImagesKHR");
     int32_t r = f(dev, sc, count, imgs);
     if (imgs && r >= 0) {
         g_nswap = *count < 16 ? *count : 16; memcpy(g_swap_real, imgs, g_nswap * 8); memcpy(g_swap_imgs, imgs, g_nswap * 8);
@@ -220,7 +257,7 @@ static int32_t my_vkCreateImageView(void *dev, const VkViewCIHead *ci, const voi
     return r;
 }
 static int32_t my_vkCreateImageView_in(void *dev, const VkViewCIHead *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateImageView");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateImageView");
     if (!g_own && g_swap_unorm && ci->format == g_swap_srgb)
         for (uint32_t i = 0; i < g_nswap; i++) if (g_swap_imgs[i] == ci->image) {
             unsigned char tmp[128]; memcpy(tmp, ci, sizeof tmp);   /* VkImageViewCreateInfo mide 80 bytes */
@@ -238,7 +275,7 @@ typedef struct { uint64_t h; int32_t fmt; uint32_t w, hh; } ImgRec;
 static ImgRec g_img[NIMG]; static unsigned g_nimg;
 static const ImgRec *img_find(uint64_t h) { for (unsigned i = 0; i < NIMG; i++) if (g_img[i].h == h) return &g_img[i]; return NULL; }
 static int32_t my_vkCreateImage(void *dev, const VkImgCIHead *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateImage");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateImage");
     int32_t r = f(dev, ci, alloc, out);
     if (r == 0 && out) { unsigned k = __atomic_fetch_add(&g_nimg, 1, __ATOMIC_RELAXED) % NIMG; g_img[k].h = *out; g_img[k].fmt = ci->format; g_img[k].w = ci->w; g_img[k].hh = ci->h; }
     static int n;
@@ -254,7 +291,7 @@ static uint64_t g_tm_mod[NTM], g_tm_layout[NTM]; static int g_ntm_mod, g_ntm_lay
 static int find_bytes(const char *h, size_t n, const char *k, size_t m) { for (size_t i = 0; i + m <= n; i++) if (h[i] == k[0] && !memcmp(h + i, k, m)) return 1; return 0; }
 static int tm_is_layout(uint64_t l) { for (int i = 0; i < g_ntm_layout; i++) if (g_tm_layout[i] == l) return 1; return 0; }
 static int32_t my_vkCreateShaderModule(void *dev, const void *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateShaderModule");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateShaderModule");
     int32_t r = f(dev, ci, alloc, out);
     static int n; if (r != 0 || n++ < 3) plog("vk: shader (%zu bytes) -> %d", *(const size_t *)((const char *)ci + 24), r);
     if (r == 0 && out) {   /* 0.41: shaders del tonemap (TonemapLens/Lens/LensDrop llevan el bloque TTonemapPushConstants) */
@@ -274,7 +311,7 @@ static int32_t my_vkCreateShaderModule(void *dev, const void *ci, const void *al
 static RMutex g_gpu_lock;
 static void *g_pc_dev; static uint64_t g_pc; static volatile unsigned g_pc_compiles, g_pc_saved_at; static u64 g_pc_last_compile;
 static int32_t my_vkCreateGraphicsPipelines(void *dev, uint64_t cache, uint32_t cnt, const void *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateGraphicsPipelines");
+    int32_t (*f)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateGraphicsPipelines");
     rmutexLock(&g_gpu_lock);
     int32_t r = f(dev, cache, cnt, ci, alloc, out);
     rmutexUnlock(&g_gpu_lock);
@@ -292,7 +329,7 @@ static int32_t my_vkCreateGraphicsPipelines(void *dev, uint64_t cache, uint32_t 
     return r;
 }
 static int32_t my_vkCreateComputePipelines(void *dev, uint64_t cache, uint32_t cnt, const void *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateComputePipelines");
+    int32_t (*f)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateComputePipelines");
     rmutexLock(&g_gpu_lock);
     int32_t r = f(dev, cache, cnt, ci, alloc, out);
     rmutexUnlock(&g_gpu_lock);
@@ -301,10 +338,10 @@ static int32_t my_vkCreateComputePipelines(void *dev, uint64_t cache, uint32_t c
     return r;
 }
 /* ---- cache de pipelines en la SD (como FH2): NVK compila una vez; las siguientes veces lee lo compilado ---- */
-#define PCACHE_PATH "sdmc:/switch/payback3/fs/cache/nvk_pipelines.bin"
+#define PCACHE_PATH "sdmc:/switch/theforest-native/fs/cache/nvk_pipelines.bin"
 typedef struct { int32_t sType; const void *pNext; uint32_t flags; size_t size; const void *data; } VkPCacheCI;
 static int32_t my_vkCreatePipelineCache(void *dev, const VkPCacheCI *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreatePipelineCache");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreatePipelineCache");
     VkPCacheCI c = *ci; void *buf = NULL;
     if (!c.size) {
         FILE *fp = fopen(PCACHE_PATH, "rb");
@@ -325,14 +362,14 @@ static int32_t my_vkCreatePipelineCache(void *dev, const VkPCacheCI *ci, const v
 void vk_cache_tick(void) {
     if (!g_pc || g_pc_compiles == g_pc_saved_at) return;
     if (armTicksToNs(armGetSystemTick()) - g_pc_last_compile < 5000000000ull) return;
-    int32_t (*get)(void *, uint64_t, size_t *, void *) = (void *)real(g_instance, "vkGetPipelineCacheData");
+    int32_t (*get)(void *, uint64_t, size_t *, void *) = (void *)real_c("vkGetPipelineCacheData");
     unsigned now_c = g_pc_compiles;
     rmutexLock(&g_gpu_lock);
     size_t n = 0; void *b = NULL; int32_t r = get(g_pc_dev, g_pc, &n, NULL);
     if (r == 0 && n && (b = malloc(n))) r = get(g_pc_dev, g_pc, &n, b);
     rmutexUnlock(&g_gpu_lock);
     if (r == 0 && b) {
-        mkdir("sdmc:/switch/payback3/fs/cache", 0777);
+        mkdir("sdmc:/switch/theforest-native/fs", 0777); mkdir("sdmc:/switch/theforest-native/fs/cache", 0777);
         FILE *fp = fopen(PCACHE_PATH ".tmp", "wb");
         if (fp) {
             size_t w = fwrite(b, 1, n, fp); fclose(fp);
@@ -357,7 +394,7 @@ static volatile unsigned g_newpipe_gen, g_newpipe_seen;
 #define NPSET 16384
 static uint64_t g_pipeset[NPSET]; static Mutex g_pipeset_mtx; static unsigned g_npipes, g_idles;
 static void my_vkCmdBindPipeline(void *cb, uint32_t bp, uint64_t pipe) {
-    void (*f)(void *, uint32_t, uint64_t) = (void *)real(g_instance, "vkCmdBindPipeline");
+    void (*f)(void *, uint32_t, uint64_t) = (void *)real_c("vkCmdBindPipeline");
     int fresh = 0;
     if (pipe) {
         mutexLock(&g_pipeset_mtx);
@@ -392,7 +429,7 @@ static volatile u64 g_nc_bytes_synced; static volatile unsigned g_nc_syncs;
 static void memtypes_load(void) {
     if (g_memtype_ok || !g_physdev_for_mem) return;
     uint8_t p[520]; memset(p, 0, sizeof p);
-    void (*f)(void *, void *) = (void *)real(g_instance, "vkGetPhysicalDeviceMemoryProperties");
+    void (*f)(void *, void *) = (void *)real_c("vkGetPhysicalDeviceMemoryProperties");
     if (!f) return;
     f(g_physdev_for_mem, p);
     uint32_t n; memcpy(&n, p, 4); if (n > 32) n = 32;
@@ -402,10 +439,10 @@ static void memtypes_load(void) {
 }
 static int own_create(void *dev, uint32_t n) {
     memtypes_load();
-    int32_t (*ci)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateImage");
-    void (*gr)(void *, uint64_t, uint64_t *) = (void *)real(g_instance, "vkGetImageMemoryRequirements");
-    int32_t (*am)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkAllocateMemory");
-    int32_t (*bm)(void *, uint64_t, uint64_t, uint64_t) = (void *)real(g_instance, "vkBindImageMemory");
+    int32_t (*ci)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateImage");
+    void (*gr)(void *, uint64_t, uint64_t *) = (void *)real_c("vkGetImageMemoryRequirements");
+    int32_t (*am)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkAllocateMemory");
+    int32_t (*bm)(void *, uint64_t, uint64_t, uint64_t) = (void *)real_c("vkBindImageMemory");
     uint32_t usage = g_swap_game_usage | 0x3 | 0x10;   /* lo que pide el juego + copias + dibujar */
     for (uint32_t k = 0; k < n; k++) {
         struct { int32_t sType; const void *pNext; uint32_t flags; int32_t type, format; uint32_t w, h, d, mips, layers, samples; int32_t tiling;
@@ -439,7 +476,7 @@ static void nc_remove(uint64_t mem) {
     mutexUnlock(&g_nc_mtx);
 }
 static int32_t my_vkMapMemory(void *dev, uint64_t mem, uint64_t off, uint64_t size, uint32_t fl, void **pp) {
-    int32_t (*f)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **) = (void *)real(g_instance, "vkMapMemory");
+    int32_t (*f)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **) = (void *)real_c("vkMapMemory");
     int32_t r = f(dev, mem, off, size, fl, pp);
     if (r != 0 || !pp || !*pp) return r;
     memtypes_load();
@@ -454,13 +491,13 @@ static int32_t my_vkMapMemory(void *dev, uint64_t mem, uint64_t off, uint64_t si
     return r;
 }
 static void my_vkUnmapMemory(void *dev, uint64_t mem) {
-    void (*f)(void *, uint64_t) = (void *)real(g_instance, "vkUnmapMemory");
+    void (*f)(void *, uint64_t) = (void *)real_c("vkUnmapMemory");
     nc_sync();          /* lo ultimo que escribio el CPU llega a la memoria antes de soltar el mapeo */
     nc_remove(mem);
     f(dev, mem);
 }
 static int32_t my_vkGetFenceStatus(void *d, uint64_t fe) {
-    int32_t (*f)(void *, uint64_t) = (void *)real(g_instance, "vkGetFenceStatus");
+    int32_t (*f)(void *, uint64_t) = (void *)real_c("vkGetFenceStatus");
     int32_t r = f(d, fe);
     if (r == 0) nc_sync();
     return r;
@@ -471,7 +508,7 @@ typedef struct { uint64_t buf, mem, off; } BufBind;
 #define NBB 8192
 static BufBind g_bb[NBB]; static unsigned g_nbb;
 static int32_t my_vkBindBufferMemory(void *dev, uint64_t buf, uint64_t mem, uint64_t off) {
-    int32_t (*f)(void *, uint64_t, uint64_t, uint64_t) = (void *)real(g_instance, "vkBindBufferMemory");
+    int32_t (*f)(void *, uint64_t, uint64_t, uint64_t) = (void *)real_c("vkBindBufferMemory");
     int32_t r = f(dev, buf, mem, off);
     if (r == 0) { unsigned k = __atomic_fetch_add(&g_nbb, 1, __ATOMIC_RELAXED) % NBB; g_bb[k].buf = buf; g_bb[k].mem = mem; g_bb[k].off = off; }
     return r;
@@ -553,13 +590,13 @@ static void capture_on_present(void *q, const void *info);
 static const void *keep_on_present(void *q, const uint8_t *info, uint8_t *tmp);
 static void bcap_after_submit(uint32_t cnt, const uint8_t *sub);
 static int32_t my_vkQueueSubmit_in(void *q, uint32_t cnt, const void *sub, uint64_t fence) {
-    int32_t (*f)(void *, uint32_t, const void *, uint64_t) = (void *)real(g_instance, "vkQueueSubmit");
+    int32_t (*f)(void *, uint32_t, const void *, uint64_t) = (void *)real_c("vkQueueSubmit");
     nc_sync();          /* lo que el CPU escribio en memoria con cache llega a la RAM antes de que la GPU lo lea */
     rmutexLock(&g_gpu_lock);
     {
         unsigned g = __atomic_load_n(&g_newpipe_gen, __ATOMIC_SEQ_CST);
         if (g != g_newpipe_seen) {
-            int32_t (*wi)(void *) = (void *)real(g_instance, "vkQueueWaitIdle");
+            int32_t (*wi)(void *) = (void *)real_c("vkQueueWaitIdle");
             wi(q);
             g_newpipe_seen = g;
             unsigned n = ++g_idles;
@@ -574,7 +611,7 @@ static int32_t my_vkQueueSubmit_in(void *q, uint32_t cnt, const void *sub, uint6
     return r;
 }
 static int32_t my_vkQueueWaitIdle(void *q) {
-    int32_t (*f)(void *) = (void *)real(g_instance, "vkQueueWaitIdle");
+    int32_t (*f)(void *) = (void *)real_c("vkQueueWaitIdle");
     rmutexLock(&g_gpu_lock);
     int32_t r = f(q);
     rmutexUnlock(&g_gpu_lock);
@@ -634,14 +671,14 @@ static uint64_t msz_take(uint64_t h) {   /* con g_late_mtx */
 static void real_free(LateFree *e) {
     { static int nl; if (nl++ < 200) plog("vk: memoria liberada de verdad: %s %#llx (%llu KB) tras %llu ms", e->kind ? "imagen" : "memoria",
            (unsigned long long)e->h, (unsigned long long)(e->size >> 10), (unsigned long long)((armTicksToNs(armGetSystemTick()) - e->t0) / 1000000)); }
-    if (e->kind == 1) { void (*di)(void *, uint64_t, const void *) = (void *)real(g_instance, "vkDestroyImage"); di(e->dev, e->h, NULL); }
-    else { void (*fm)(void *, uint64_t, const void *) = (void *)real(g_instance, "vkFreeMemory"); fm(e->dev, e->h, NULL); }
+    if (e->kind == 1) { void (*di)(void *, uint64_t, const void *) = (void *)real_c("vkDestroyImage"); di(e->dev, e->h, NULL); }
+    else { void (*fm)(void *, uint64_t, const void *) = (void *)real_c("vkFreeMemory"); fm(e->dev, e->h, NULL); }
     g_late_done++;
 }
 /* con g_late_mtx tomado: revisa las fences propias y libera lo que ya no usa nadie */
 static void late_flush_locked(int all) {
-    int32_t (*gs)(void *, uint64_t) = (void *)real(g_instance, "vkGetFenceStatus");
-    void (*df)(void *, uint64_t, const void *) = (void *)real(g_instance, "vkDestroyFence");
+    int32_t (*gs)(void *, uint64_t) = (void *)real_c("vkGetFenceStatus");
+    void (*df)(void *, uint64_t, const void *) = (void *)real_c("vkDestroyFence");
     for (int i = 0; i < g_nf; ) {
         if (all || gs(g_device, g_fences[i].f) == 0) {
             for (int k = 0; k < g_ncb; k++) if (g_cb[k].st == 3 && g_cb[k].fence == g_fences[i].id) g_cb[k].st = 4;
@@ -669,7 +706,7 @@ static void late_flush(int all) { mutexLock(&g_late_mtx); late_flush_locked(all)
 static void late_push(void *dev, uint64_t h, int kind) {
     mutexLock(&g_late_mtx);
     if (g_nlate >= NLATE) {   /* lleno (no deberia): se espera a que la GPU termine todo y se libera lo seguro */
-        void (*wi)(void *) = (void *)real(g_instance, "vkDeviceWaitIdle");
+        void (*wi)(void *) = (void *)real_c("vkDeviceWaitIdle");
         mutexUnlock(&g_late_mtx); rmutexLock(&g_gpu_lock); wi(g_device); rmutexUnlock(&g_gpu_lock); mutexLock(&g_late_mtx);
         late_flush_locked(2);
         if (g_nlate >= NLATE) { real_free(&g_late[0]); g_late[0] = g_late[--g_nlate]; }
@@ -701,28 +738,28 @@ static void my_vkFreeMemory(void *dev, uint64_t mem, const void *alloc) {
 }
 /* estado de los command buffers */
 static int32_t my_vkBeginCommandBuffer(void *cb, const void *info) {
-    int32_t (*f)(void *, const void *) = (void *)real(g_instance, "vkBeginCommandBuffer");
+    int32_t (*f)(void *, const void *) = (void *)real_c("vkBeginCommandBuffer");
     mutexLock(&g_late_mtx);
     int i = cb_find(cb, 1); if (i >= 0) { g_cb[i].gen++; g_cb[i].st = 1; g_cb[i].multi = 0; }
     mutexUnlock(&g_late_mtx);
     return f(cb, info);
 }
 static int32_t my_vkEndCommandBuffer(void *cb) {
-    int32_t (*f)(void *) = (void *)real(g_instance, "vkEndCommandBuffer");
+    int32_t (*f)(void *) = (void *)real_c("vkEndCommandBuffer");
     mutexLock(&g_late_mtx);
     int i = cb_find(cb, 1); if (i >= 0 && g_cb[i].st == 1) g_cb[i].st = 2;
     mutexUnlock(&g_late_mtx);
     return f(cb);
 }
 static int32_t my_vkResetCommandBuffer(void *cb, uint32_t flags) {
-    int32_t (*f)(void *, uint32_t) = (void *)real(g_instance, "vkResetCommandBuffer");
+    int32_t (*f)(void *, uint32_t) = (void *)real_c("vkResetCommandBuffer");
     mutexLock(&g_late_mtx);
     int i = cb_find(cb, 1); if (i >= 0) { g_cb[i].gen++; g_cb[i].st = 0; }
     mutexUnlock(&g_late_mtx);
     return f(cb, flags);
 }
 static int32_t my_vkAllocateMemory(void *dev, const void *info, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkAllocateMemory");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkAllocateMemory");
     int32_t r = f(dev, info, alloc, out);
     if (r == 0 && out) {   /* VkMemoryAllocateInfo: allocationSize en +16 */
         mutexLock(&g_late_mtx);
@@ -739,7 +776,7 @@ static int32_t my_vkAllocateMemory(void *dev, const void *info, const void *allo
 }
 /* 0.26: altas y bajas de command buffers, para que la tabla no se llene de command buffers muertos */
 static int32_t my_vkAllocateCommandBuffers(void *dev, const void *info, void **out) {
-    int32_t (*f)(void *, const void *, void **) = (void *)real(g_instance, "vkAllocateCommandBuffers");
+    int32_t (*f)(void *, const void *, void **) = (void *)real_c("vkAllocateCommandBuffers");
     int32_t r = f(dev, info, out);
     if (r == 0) {
         /* VkCommandBufferAllocateInfo: commandPool +16, level +24 (1 = secundario), commandBufferCount +28 */
@@ -755,7 +792,7 @@ static int32_t my_vkAllocateCommandBuffers(void *dev, const void *info, void **o
     return r;
 }
 static void my_vkFreeCommandBuffers(void *dev, uint64_t pool, uint32_t n, void *const *cbs) {
-    void (*f)(void *, uint64_t, uint32_t, void *const *) = (void *)real(g_instance, "vkFreeCommandBuffers");
+    void (*f)(void *, uint64_t, uint32_t, void *const *) = (void *)real_c("vkFreeCommandBuffers");
     mutexLock(&g_late_mtx);
     for (uint32_t k = 0; k < n && cbs; k++) {
         int i = cbs[k] ? cb_find(cbs[k], 0) : -1;
@@ -765,14 +802,14 @@ static void my_vkFreeCommandBuffers(void *dev, uint64_t pool, uint32_t n, void *
     f(dev, pool, n, cbs);
 }
 static int32_t my_vkResetCommandPool(void *dev, uint64_t pool, uint32_t flags) {
-    int32_t (*f)(void *, uint64_t, uint32_t) = (void *)real(g_instance, "vkResetCommandPool");
+    int32_t (*f)(void *, uint64_t, uint32_t) = (void *)real_c("vkResetCommandPool");
     mutexLock(&g_late_mtx);
     for (int i = 0; i < g_ncb; i++) if (g_cb[i].h && g_cb[i].pool == pool) { g_cb[i].gen++; g_cb[i].st = 0; }
     mutexUnlock(&g_late_mtx);
     return f(dev, pool, flags);
 }
 static void my_vkDestroyCommandPool(void *dev, uint64_t pool, const void *alloc) {
-    void (*f)(void *, uint64_t, const void *) = (void *)real(g_instance, "vkDestroyCommandPool");
+    void (*f)(void *, uint64_t, const void *) = (void *)real_c("vkDestroyCommandPool");
     mutexLock(&g_late_mtx);
     for (int i = 0; i < g_ncb; i++) if (g_cb[i].h && g_cb[i].pool == pool) { g_cb[i].gen++; g_cb[i].st = 0; g_cb[i].h = NULL; }
     mutexUnlock(&g_late_mtx);
@@ -781,8 +818,8 @@ static void my_vkDestroyCommandPool(void *dev, uint64_t pool, const void *alloc)
 /* tras un vkQueueSubmit del juego (con g_gpu_lock): fence propia detras, y sus command buffers pasan a "en vuelo" */
 static void cb_after_submit(void *q, uint32_t cnt, const void *sub) {
     if (!g_device) return;
-    int32_t (*cf)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateFence");
-    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real(g_instance, "vkQueueSubmit");
+    int32_t (*cf)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateFence");
+    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real_c("vkQueueSubmit");
     mutexLock(&g_late_mtx);
     if (g_nf >= MAXF) late_flush_locked(0);
     int id = -1;
@@ -822,13 +859,13 @@ static int32_t my_vkQueueSubmit(void *q, uint32_t cnt, const void *sub, uint64_t
     u64 t = tnow(); int32_t r = my_vkQueueSubmit_in(q, cnt, sub, fence); __atomic_add_fetch(&g_t_sub, tnow() - t, __ATOMIC_RELAXED); return r;
 }
 static int32_t my_vkAcquireNextImageKHR(void *d, uint64_t sc, uint64_t to, uint64_t sem, uint64_t fe, uint32_t *idx) {
-    int32_t (*f)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t *) = (void *)real(g_instance, "vkAcquireNextImageKHR");
+    int32_t (*f)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t *) = (void *)real_c("vkAcquireNextImageKHR");
     u64 t = tnow(); int32_t r = f(d, sc, to, sem, fe, idx); __atomic_add_fetch(&g_t_acq, tnow() - t, __ATOMIC_RELAXED);
     if (r != 0) { static int n; if (n++ < 5) plog("vk: vkAcquireNextImageKHR -> %d", r); }
     return r;
 }
 static int32_t my_vkWaitForFences(void *d, uint32_t n, const uint64_t *fs, uint32_t all, uint64_t to) {
-    int32_t (*f)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = (void *)real(g_instance, "vkWaitForFences");
+    int32_t (*f)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = (void *)real_c("vkWaitForFences");
     u64 t = tnow(); int32_t r = f(d, n, fs, all, to); __atomic_add_fetch(&g_t_wf, tnow() - t, __ATOMIC_RELAXED);
     if (r == 0) nc_sync();
     return r;
@@ -843,12 +880,12 @@ CNT_WRAP(vkCmdDrawIndexedIndirectCount, g_n_indcnt, (void *c, uint64_t b, uint64
 CNT_WRAP(vkCmdDispatch, g_n_disp, (void *c, uint32_t x, uint32_t y, uint32_t z), (c, x, y, z))
 CNT_WRAP(vkCmdDispatchIndirect, g_n_dispind, (void *c, uint64_t b, uint64_t o), (c, b, o))
 static void my_vkCmdCopyImageToBuffer(void *c, uint64_t i, uint32_t l, uint64_t b, uint32_t n, const void *r) {
-    void (*f)(void *, uint64_t, uint32_t, uint64_t, uint32_t, const void *) = (void *)real(g_instance, "vkCmdCopyImageToBuffer");
+    void (*f)(void *, uint64_t, uint32_t, uint64_t, uint32_t, const void *) = (void *)real_c("vkCmdCopyImageToBuffer");
     __atomic_add_fetch(&g_n_c2b, 1, __ATOMIC_RELAXED); c2b_note(i, b, n, r); f(c, i, l, b, n, r);
     /* 0.40: el juego no pone barrera "la copia termino -> el CPU lee" (en Android no hace falta). En NVK esa barrera
        es la que espera a la GPU antes de dar por buena la memoria (nvk_cmd_buffer.c: HOST_READ -> WFI). */
     void (*pb)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const void *) =
-        (void *)real(g_instance, "vkCmdPipelineBarrier");
+        (void *)real_c("vkCmdPipelineBarrier");
     struct { int32_t sType; const void *pNext; uint32_t sa, da; } mb = { 46, NULL, 0x1000 /* TRANSFER_WRITE */, 0x2000 /* HOST_READ */ };
     pb(c, 0x1000 /* TRANSFER */, 0x4000 /* HOST */, 0, 1, &mb, 0, NULL, 0, NULL);
 }
@@ -866,7 +903,7 @@ void vk_frame_report(void) {
 }
 
 static int32_t my_vkDeviceWaitIdle(void *dev) {
-    int32_t (*f)(void *) = (void *)real(g_instance, "vkDeviceWaitIdle");
+    int32_t (*f)(void *) = (void *)real_c("vkDeviceWaitIdle");
     rmutexLock(&g_gpu_lock); int32_t r = f(dev); rmutexUnlock(&g_gpu_lock);
     nc_sync();
     late_flush(1);   /* la GPU ya termino todo */
@@ -874,7 +911,7 @@ static int32_t my_vkDeviceWaitIdle(void *dev) {
 }
 
 static int32_t my_vkQueuePresentKHR(void *q, const void *info) {
-    int32_t (*f)(void *, const void *) = (void *)real(g_instance, "vkQueuePresentKHR");
+    int32_t (*f)(void *, const void *) = (void *)real_c("vkQueuePresentKHR");
     capture_on_present(q, info);
     uint8_t ptmp[64]; info = keep_on_present(q, info, ptmp);
     u64 t0 = tnow();
@@ -909,7 +946,7 @@ static int swap_index(uint64_t img);
 #define NFB 1024
 static FbRec g_fb[NFB]; static unsigned g_nfb;
 static int32_t my_vkCreateFramebuffer(void *dev, const uint8_t *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateFramebuffer");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateFramebuffer");
     int32_t r = f(dev, ci, alloc, out);
     if (r == 0 && out) { unsigned k = __atomic_fetch_add(&g_nfb, 1, __ATOMIC_RELAXED) % NFB; g_fb[k].h = *out; g_fb[k].w = *(const uint32_t *)(ci + 48); g_fb[k].hh = *(const uint32_t *)(ci + 52);
         uint32_t na = *(const uint32_t *)(ci + 32); const uint64_t *av = *(const uint64_t *const *)(ci + 40); g_fb[k].natt = na;
@@ -950,7 +987,7 @@ static void bb_end(void *c) {
     }
 }
 static void my_vkCmdBeginRenderPass(void *c, const uint8_t *bi, int32_t contents) {
-    void (*f)(void *, const void *, int32_t) = (void *)real(g_instance, "vkCmdBeginRenderPass");
+    void (*f)(void *, const void *, int32_t) = (void *)real_c("vkCmdBeginRenderPass");
     bb_begin(c, *(const uint64_t *)(bi + 24));
     if (g_pass_log && g_pass_n < 250) {
         g_cur_rp = *(const uint64_t *)(bi + 16); g_cur_fb = *(const uint64_t *)(bi + 24);
@@ -968,13 +1005,13 @@ static void my_vkCmdBeginRenderPass(void *c, const uint8_t *bi, int32_t contents
     f(c, bi, contents);
 }
 static void my_vkCmdEndRenderPass(void *c) {
-    void (*f)(void *) = (void *)real(g_instance, "vkCmdEndRenderPass");
+    void (*f)(void *) = (void *)real_c("vkCmdEndRenderPass");
     f(c);
     bb_end(c);
     if (g_pass_log && g_pass_n < 250) { plog("    -> %u dibujos", g_n_draw + g_n_drawi + g_n_ind - g_pass_d0); cap_pass_after(c); g_pass_n++; }
 }
 static void my_vkCmdSetViewport(void *c, uint32_t first, uint32_t n, const float *vp) {
-    void (*f)(void *, uint32_t, uint32_t, const float *) = (void *)real(g_instance, "vkCmdSetViewport");
+    void (*f)(void *, uint32_t, uint32_t, const float *) = (void *)real_c("vkCmdSetViewport");
     if (g_pass_log && g_pass_n < 250 && vp) { static int lastn = -1; if (lastn != g_pass_n) { lastn = g_pass_n; plog("    viewport %g,%g %gx%g prof %g-%g", vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]); } }
     f(c, first, n, vp);
 }
@@ -989,11 +1026,11 @@ static int cap_init(void) {
     memtypes_load();
     struct { int32_t sType; const void *pNext; uint32_t flags; uint64_t size; uint32_t usage; int32_t sharing; uint32_t nq; const uint32_t *q; } bci =
         { 12, NULL, 0, CAP_SZ, 0x2 /* TRANSFER_DST */, 0, 0, NULL };
-    int32_t (*cb)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateBuffer");
-    void (*gr)(void *, uint64_t, uint64_t *) = (void *)real(g_instance, "vkGetBufferMemoryRequirements");
-    int32_t (*am)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkAllocateMemory");
-    int32_t (*bm)(void *, uint64_t, uint64_t, uint64_t) = (void *)real(g_instance, "vkBindBufferMemory");
-    int32_t (*mm)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **) = (void *)real(g_instance, "vkMapMemory");
+    int32_t (*cb)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateBuffer");
+    void (*gr)(void *, uint64_t, uint64_t *) = (void *)real_c("vkGetBufferMemoryRequirements");
+    int32_t (*am)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkAllocateMemory");
+    int32_t (*bm)(void *, uint64_t, uint64_t, uint64_t) = (void *)real_c("vkBindBufferMemory");
+    int32_t (*mm)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **) = (void *)real_c("vkMapMemory");
     if (cb(g_device, &bci, NULL, &g_cap_buf) != 0) { plog("captura: no se pudo crear el buffer"); return 0; }
     uint64_t req[3]; gr(g_device, g_cap_buf, req);      /* size, alignment, memoryTypeBits (u32) */
     uint32_t bits = (uint32_t)req[2], type = 99;
@@ -1034,7 +1071,7 @@ static void px_rgb(int f, const uint8_t *p, float *rgb) {
 /* guarda la imagen como .bmp (los valores mayores que 1 se recortan) y anota promedio, maximo y pixeles no negros */
 static void cap_save(const char *name, const uint8_t *src, int fmt, uint32_t w, uint32_t h) {
     int bpp = fmt_bpp(fmt); if (!bpp || !w || !h) return;
-    char path[128]; snprintf(path, sizeof path, "sdmc:/switch/payback3/%s.bmp", name);
+    char path[128]; snprintf(path, sizeof path, "sdmc:/switch/theforest-native/%s.bmp", name);
     uint32_t row = (w * 3 + 3) & ~3u, img = row * h;
     uint8_t *out = calloc(1, img + 54); if (!out) return;
     double sum[3] = { 0, 0, 0 }; float mx = 0; uint32_t nz = 0, nnan = 0;
@@ -1065,13 +1102,13 @@ typedef struct { int32_t sType; const void *pNext; uint32_t srcAcc, dstAcc; int3
                  uint32_t aspect, mip0, nmip, layer0, nlayer; uint32_t pad; } ImgBar;
 typedef struct { uint64_t off; uint32_t rowlen, imgh; uint32_t aspect, mip, layer0, nlayer; int32_t x, y, z; uint32_t w, h, d; } BufImgCopy;
 static void cmd_copy_img(void *c, uint64_t img, int32_t layout, uint32_t w, uint32_t h, uint64_t off) {
-    void (*cp)(void *, uint64_t, int32_t, uint64_t, uint32_t, const void *) = (void *)real(g_instance, "vkCmdCopyImageToBuffer");
+    void (*cp)(void *, uint64_t, int32_t, uint64_t, uint32_t, const void *) = (void *)real_c("vkCmdCopyImageToBuffer");
     BufImgCopy r = { off, 0, 0, 1, 0, 0, 1, 0, 0, 0, w, h, 1 };
     cp(c, img, layout, g_cap_buf, 1, &r);
 }
 static void cmd_bar(void *c, uint64_t img, int32_t ol, int32_t nl, uint32_t sa, uint32_t da) {
     void (*pb)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const void *) =
-        (void *)real(g_instance, "vkCmdPipelineBarrier");
+        (void *)real_c("vkCmdPipelineBarrier");
     ImgBar b = { 45, NULL, sa, da, ol, nl, ~0u, ~0u, img, 1, 0, 1, 0, 1, 0 };
     pb(c, 0x10000 /* ALL_COMMANDS */, 0x10000, 0, 0, NULL, 0, NULL, 1, &b);
 }
@@ -1083,7 +1120,7 @@ static void *g_bcap_cmd; static int g_bcap_fmt; static uint32_t g_bcap_w, g_bcap
 static unsigned g_nblit, g_nblit_swap;
 static int g_bcap_want = 150;       /* numero de blit a la pantalla que se captura */
 static void my_vkCmdBlitImage(void *c, uint64_t src, int32_t sl, uint64_t dst, int32_t dl, uint32_t n, const uint8_t *reg, int32_t filter) {
-    void (*f)(void *, uint64_t, int32_t, uint64_t, int32_t, uint32_t, const void *, int32_t) = (void *)real(g_instance, "vkCmdBlitImage");
+    void (*f)(void *, uint64_t, int32_t, uint64_t, int32_t, uint32_t, const void *, int32_t) = (void *)real_c("vkCmdBlitImage");
     f(c, src, sl, dst, dl, n, reg, filter);
     unsigned k = ++g_nblit;
     const ImgRec *si = img_find(src), *di = img_find(dst);
@@ -1125,16 +1162,16 @@ static void present_capture(void *q, const uint8_t *info, const char *name) {
     uint64_t img = g_swap_imgs[idx];
     if (!g_cap_cb) {
         struct { int32_t sType; const void *pNext; uint32_t flags, qf; } pci = { 39, NULL, 0x2 /* RESET */, 0 };
-        int32_t (*cp)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateCommandPool");
-        int32_t (*ac)(void *, const void *, void **) = (void *)real(g_instance, "vkAllocateCommandBuffers");
+        int32_t (*cp)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateCommandPool");
+        int32_t (*ac)(void *, const void *, void **) = (void *)real_c("vkAllocateCommandBuffers");
         if (cp(g_device, &pci, NULL, &g_cap_pool) != 0) { plog("captura: sin command pool"); return; }
         struct { int32_t sType; const void *pNext; uint64_t pool; int32_t level; uint32_t n; } aci = { 40, NULL, g_cap_pool, 0, 1 };
         if (ac(g_device, &aci, &g_cap_cb) != 0) { plog("captura: sin command buffer"); g_cap_cb = NULL; return; }
     }
-    int32_t (*bg)(void *, const void *) = (void *)real(g_instance, "vkBeginCommandBuffer");
-    int32_t (*en)(void *) = (void *)real(g_instance, "vkEndCommandBuffer");
-    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real(g_instance, "vkQueueSubmit");
-    int32_t (*wi)(void *) = (void *)real(g_instance, "vkQueueWaitIdle");
+    int32_t (*bg)(void *, const void *) = (void *)real_c("vkBeginCommandBuffer");
+    int32_t (*en)(void *) = (void *)real_c("vkEndCommandBuffer");
+    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real_c("vkQueueSubmit");
+    int32_t (*wi)(void *) = (void *)real_c("vkQueueWaitIdle");
     struct { int32_t sType; const void *pNext; uint32_t flags; const void *inh; } bi = { 42, NULL, 1, NULL };
     rmutexLock(&g_gpu_lock);
     wi(q);                          /* lo del juego (incluida la imagen interna) ya termino */
@@ -1213,7 +1250,7 @@ static void pc_on_present2(void *q, int d) {
     if (g_pc_state == 2) {
         int all = 1; for (int k = 0; k < g_npc_cmds; k++) if (!g_pc_sub[k]) all = 0;
         if (!all && g_stat_frames < g_pc_frame + 5) return;
-        int32_t (*wi)(void *) = (void *)real(g_instance, "vkQueueWaitIdle");
+        int32_t (*wi)(void *) = (void *)real_c("vkQueueWaitIdle");
         rmutexLock(&g_gpu_lock); wi(q); rmutexUnlock(&g_gpu_lock);
         if (!all) plog("captura: algunos command buffers no se enviaron a tiempo");
         int i0 = g_npc > NSLOT ? g_npc - NSLOT : 0;
@@ -1242,10 +1279,10 @@ static int keep_init(void) {
     struct { int32_t sType; const void *pNext; uint32_t flags; int32_t type, format; uint32_t w, h, d, mips, layers, samples; int32_t tiling;
              uint32_t usage; int32_t sharing; uint32_t nq; const uint32_t *q; int32_t layout; } ici =
         { 14, NULL, 0, 1, fmt, g_swap_w, g_swap_h, 1, 1, 1, 1, 0, 0x3, 0, 0, NULL, 0 };
-    int32_t (*ci)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateImage");
-    void (*gr)(void *, uint64_t, uint64_t *) = (void *)real(g_instance, "vkGetImageMemoryRequirements");
-    int32_t (*am)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkAllocateMemory");
-    int32_t (*bm)(void *, uint64_t, uint64_t, uint64_t) = (void *)real(g_instance, "vkBindImageMemory");
+    int32_t (*ci)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateImage");
+    void (*gr)(void *, uint64_t, uint64_t *) = (void *)real_c("vkGetImageMemoryRequirements");
+    int32_t (*am)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkAllocateMemory");
+    int32_t (*bm)(void *, uint64_t, uint64_t, uint64_t) = (void *)real_c("vkBindImageMemory");
     if (ci(g_device, &ici, NULL, &g_keep_img) != 0) { plog("reponer: no se pudo crear la imagen"); return 0; }
     uint64_t req[3]; gr(g_device, g_keep_img, req);
     uint32_t bits = (uint32_t)req[2], type = 99;
@@ -1254,10 +1291,10 @@ static int keep_init(void) {
     struct { int32_t sType; const void *pNext; uint64_t size; uint32_t type; } ai = { 5, NULL, req[0], type };
     if (type == 99 || am(g_device, &ai, NULL, &g_keep_mem) != 0 || bm(g_device, g_keep_img, g_keep_mem, 0) != 0) { plog("reponer: sin memoria"); return 0; }
     struct { int32_t sType; const void *pNext; uint32_t flags, qf; } pci = { 39, NULL, 0x2, 0 };
-    int32_t (*cp)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateCommandPool");
-    int32_t (*ac)(void *, const void *, void **) = (void *)real(g_instance, "vkAllocateCommandBuffers");
-    int32_t (*cs)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateSemaphore");
-    int32_t (*cf)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateFence");
+    int32_t (*cp)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateCommandPool");
+    int32_t (*ac)(void *, const void *, void **) = (void *)real_c("vkAllocateCommandBuffers");
+    int32_t (*cs)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateSemaphore");
+    int32_t (*cf)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateFence");
     if (cp(g_device, &pci, NULL, &g_kp_pool) != 0) { plog("reponer: sin command pool"); return 0; }
     struct { int32_t sType; const void *pNext; uint64_t pool; int32_t level; uint32_t n; } aci = { 40, NULL, g_kp_pool, 0, g_nswap };
     if (ac(g_device, &aci, g_kp_cb) != 0) { plog("reponer: sin command buffers"); return 0; }
@@ -1271,12 +1308,12 @@ static int keep_init(void) {
 /* graba y envia: dir 0 = pantalla -> guardada, dir 1 = guardada -> pantalla. Espera los semaforos del present y
    devuelve en *sem el semaforo propio que el present debe esperar. */
 static int keep_copy(void *q, const uint8_t *info, uint32_t idx, int dir, uint64_t *sem) {
-    int32_t (*wf)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = (void *)real(g_instance, "vkWaitForFences");
-    int32_t (*rf)(void *, uint32_t, const uint64_t *) = (void *)real(g_instance, "vkResetFences");
-    int32_t (*bg)(void *, const void *) = (void *)real(g_instance, "vkBeginCommandBuffer");
-    int32_t (*en)(void *) = (void *)real(g_instance, "vkEndCommandBuffer");
-    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real(g_instance, "vkQueueSubmit");
-    void (*cpy)(void *, uint64_t, int32_t, uint64_t, int32_t, uint32_t, const void *) = (void *)real(g_instance, "vkCmdCopyImage");
+    int32_t (*wf)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = (void *)real_c("vkWaitForFences");
+    int32_t (*rf)(void *, uint32_t, const uint64_t *) = (void *)real_c("vkResetFences");
+    int32_t (*bg)(void *, const void *) = (void *)real_c("vkBeginCommandBuffer");
+    int32_t (*en)(void *) = (void *)real_c("vkEndCommandBuffer");
+    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real_c("vkQueueSubmit");
+    void (*cpy)(void *, uint64_t, int32_t, uint64_t, int32_t, uint32_t, const void *) = (void *)real_c("vkCmdCopyImage");
     if (wf(g_device, 1, &g_kp_fence[idx], 1, 2000000000ull) != 0) return 0;
     rf(g_device, 1, &g_kp_fence[idx]);
     void *cb = g_kp_cb[idx]; uint64_t sw = g_swap_imgs[idx];
@@ -1310,12 +1347,12 @@ static int keep_copy(void *q, const uint8_t *info, uint32_t idx, int dir, uint64
 }
 /* 0.40: con imagenes propias. mode 0 = propia -> pantalla (y si save, propia -> guardada); mode 1 = guardada -> pantalla */
 static int own_copy(void *q, const uint8_t *info, uint32_t idx, int mode, int save, uint64_t *sem) {
-    int32_t (*wf)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = (void *)real(g_instance, "vkWaitForFences");
-    int32_t (*rf)(void *, uint32_t, const uint64_t *) = (void *)real(g_instance, "vkResetFences");
-    int32_t (*bg)(void *, const void *) = (void *)real(g_instance, "vkBeginCommandBuffer");
-    int32_t (*en)(void *) = (void *)real(g_instance, "vkEndCommandBuffer");
-    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real(g_instance, "vkQueueSubmit");
-    void (*cpy)(void *, uint64_t, int32_t, uint64_t, int32_t, uint32_t, const void *) = (void *)real(g_instance, "vkCmdCopyImage");
+    int32_t (*wf)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = (void *)real_c("vkWaitForFences");
+    int32_t (*rf)(void *, uint32_t, const uint64_t *) = (void *)real_c("vkResetFences");
+    int32_t (*bg)(void *, const void *) = (void *)real_c("vkBeginCommandBuffer");
+    int32_t (*en)(void *) = (void *)real_c("vkEndCommandBuffer");
+    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = (void *)real_c("vkQueueSubmit");
+    void (*cpy)(void *, uint64_t, int32_t, uint64_t, int32_t, uint32_t, const void *) = (void *)real_c("vkCmdCopyImage");
     if (wf(g_device, 1, &g_kp_fence[idx], 1, 2000000000ull) != 0) return 0;
     rf(g_device, 1, &g_kp_fence[idx]);
     void *cb = g_kp_cb[idx]; uint64_t own = g_swap_imgs[idx], scr = g_swap_real[idx];
@@ -1412,7 +1449,7 @@ static void capture_on_present(void *q, const void *info) {
    Se agregan dependencias completas: de cada subpase a los siguientes, de fuera al primero y del ultimo a fuera. */
 typedef struct { uint32_t src, dst, srcStage, dstStage, srcAcc, dstAcc, flags; } VkSubDep;
 static int32_t my_vkCreateRenderPass(void *dev, const uint8_t *ci, const void *alloc, uint64_t *out) {
-    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real(g_instance, "vkCreateRenderPass");
+    int32_t (*f)(void *, const void *, const void *, uint64_t *) = (void *)real_c("vkCreateRenderPass");
     uint32_t nsub = *(const uint32_t *)(ci + 32), ndep = *(const uint32_t *)(ci + 48), natt = *(const uint32_t *)(ci + 20);
     const uint8_t *subs = *(const uint8_t *const *)(ci + 40);
     const VkSubDep *deps = *(const VkSubDep *const *)(ci + 56);
@@ -1456,7 +1493,7 @@ static PFN my_vkGetDeviceProcAddr(void *dev, const char *name);
 static unsigned g_tm_n, g_tm_fix_e, g_tm_fix_w; static float g_tm_last_e;
 static int tm_bad(float v) { return !(v > 0.0f) || v > 1e30f; }
 static void my_vkCmdPushConstants(void *c, uint64_t layout, uint32_t stages, uint32_t off, uint32_t size, const void *vals) {
-    void (*f)(void *, uint64_t, uint32_t, uint32_t, uint32_t, const void *) = (void *)real(g_instance, "vkCmdPushConstants");
+    void (*f)(void *, uint64_t, uint32_t, uint32_t, uint32_t, const void *) = (void *)real_c("vkCmdPushConstants");
     if (off == 0 && size == 112 && vals && tm_is_layout(layout)) {
         float t[28]; memcpy(t, vals, sizeof t);
         unsigned n = ++g_tm_n;
@@ -1486,7 +1523,63 @@ static void my_vkCmdPushConstants(void *c, uint64_t layout, uint32_t stages, uin
     f(c, layout, stages, off, size, vals);
 }
 PFN vk_bridge_gipa(void *inst, const char *name);   /* vkGetInstanceProcAddr del puente (DXVK arranca por aqui) */
+/* ---------- The Forest (DXVK) ----------
+   DXVK ya lleva la cuenta de la memoria, los command buffers y los cuadros: los arreglos hechos para Payback (retener
+   memoria 5 s, exposicion, copia SRGB, reponer cuadros) sobran y gastan RAM y CPU. Solo se queda lo que es de NVK. */
+static int32_t dx_vkQueueSubmit(void *q, uint32_t cnt, const void *sub, uint64_t fence) {
+    int32_t (*f)(void *, uint32_t, const void *, uint64_t) = (void *)real_c("vkQueueSubmit");
+    rmutexLock(&g_gpu_lock);
+    unsigned g = __atomic_load_n(&g_newpipe_gen, __ATOMIC_SEQ_CST);
+    if (g != g_newpipe_seen) {   /* SLM de NVK: ver g_newpipe_gen */
+        int32_t (*wi)(void *) = (void *)real_c("vkQueueWaitIdle");
+        wi(q); g_newpipe_seen = g; g_idles++;
+    }
+    int32_t r = f(q, cnt, sub, fence);
+    rmutexUnlock(&g_gpu_lock);
+    if (r != 0) { static int n; if (n++ < 5) plog("vk: vkQueueSubmit -> %d%s", r, r == -4 ? " (GPU perdida: ver mesa_log.txt)" : ""); }
+    return r;
+}
+static int32_t dx_vkDeviceWaitIdle(void *dev) {
+    int32_t (*f)(void *) = (void *)real_c("vkDeviceWaitIdle");
+    rmutexLock(&g_gpu_lock); int32_t r = f(dev); rmutexUnlock(&g_gpu_lock);
+    return r;
+}
+static int32_t dx_vkQueuePresentKHR(void *q, const void *info) {
+    int32_t (*f)(void *, const void *) = (void *)real_c("vkQueuePresentKHR");
+    unsigned k = ++g_stat_frames;
+    if (k == 1) plog("vk: PRIMER CUADRO a la pantalla");
+    if (k == 60) present_capture(q, info, "captura_60");      /* fotos para saber que se ve sin depender de una foto a mano */
+    if (k == 1200) present_capture(q, info, "captura_1200");
+    rmutexLock(&g_gpu_lock);
+    int32_t r = f(q, info);
+    rmutexUnlock(&g_gpu_lock);
+    if (r != 0) { static int n; if (n++ < 5) plog("vk: vkQueuePresentKHR -> %d", r); }
+    return r;
+}
+static void *override_dx(const char *n) {
+    static const struct { const char *n; void *f; } o[] = {
+        { "vkCreateInstance", my_vkCreateInstance }, { "vkDestroyInstance", my_vkDestroyInstance },
+        { "vkCreateAndroidSurfaceKHR", my_vkCreateAndroidSurfaceKHR }, { "vkCreateDevice", my_vkCreateDevice },
+        { "vkGetInstanceProcAddr", vk_bridge_gipa }, { "vkGetDeviceProcAddr", my_vkGetDeviceProcAddr },
+        { "vkCreateSwapchainKHR", my_vkCreateSwapchainKHR }, { "vkGetSwapchainImagesKHR", my_vkGetSwapchainImagesKHR },
+        { "vkCreateGraphicsPipelines", my_vkCreateGraphicsPipelines }, { "vkCreateComputePipelines", my_vkCreateComputePipelines },
+        { "vkCreatePipelineCache", my_vkCreatePipelineCache }, { "vkCmdBindPipeline", my_vkCmdBindPipeline },
+        { "vkQueueSubmit", dx_vkQueueSubmit }, { "vkQueueWaitIdle", my_vkQueueWaitIdle }, { "vkDeviceWaitIdle", dx_vkDeviceWaitIdle },
+        { "vkQueuePresentKHR", dx_vkQueuePresentKHR },
+    };
+    for (unsigned i = 0; i < sizeof o / sizeof o[0]; i++) if (!strcmp(n, o[i].n)) return o[i].f;
+    return NULL;
+}
+/* se llama cada 10 s desde el hilo principal */
+void vk_dx_report(void) {
+    static unsigned lf; static u64 lt; u64 t = armTicksToNs(armGetSystemTick());
+    unsigned k = g_stat_frames;
+    if (k && lt) plog("cuadros: %u (%.1f por segundo) | pipelines usados %u, esperas por pipeline nuevo %u", k, (k - lf) * 1e9 / (double)(t - lt), g_npipes, g_idles);
+    lf = k; lt = t;
+}
+#define TF_DXVK 1
 static void *override_of(const char *n) {
+    if (TF_DXVK) return override_dx(n);
     if (!strcmp(n, "vkCreateInstance")) return (void *)my_vkCreateInstance;
     if (!strcmp(n, "vkCreateAndroidSurfaceKHR")) return (void *)my_vkCreateAndroidSurfaceKHR;
     if (!strcmp(n, "vkCreateDevice")) return (void *)my_vkCreateDevice;
@@ -1541,7 +1634,7 @@ static void *override_of(const char *n) {
 static PFN my_vkGetDeviceProcAddr(void *dev, const char *name) {
     void *o = override_of(name);
     if (o) return (PFN)o;
-    PFN (*f)(void *, const char *) = (void *)real(g_instance, "vkGetDeviceProcAddr");
+    PFN (*f)(void *, const char *) = (void *)real_c("vkGetDeviceProcAddr");
     PFN r = f ? f(dev, name) : NULL;
     static int n; if (n++ < 40) plog("vk: vkGetDeviceProcAddr(%s) -> %s", name, r ? "si" : "NO");
     return r;
@@ -1568,7 +1661,7 @@ void *vk_resolve(unsigned i) {
         const char *n = k_vk[i];
         p = override_of(n);
         if (!p) p = (void *)real(g_instance, n);
-        if (!p && g_device) { PFN (*f)(void *, const char *) = (void *)real(g_instance, "vkGetDeviceProcAddr"); if (f) p = (void *)f(g_device, n); }
+        if (!p && g_device) { PFN (*f)(void *, const char *) = (void *)real_c("vkGetDeviceProcAddr"); if (f) p = (void *)f(g_device, n); }
         plog("vk: %s%s", n, p ? "" : "  <-- NVK NO LA TIENE");
         /* las de instancia/dispositivo solo se guardan cuando ya existe la instancia (antes NVK no las da) */
         if (p && (g_instance || override_of(n))) g_vk_real[i] = p;
