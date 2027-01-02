@@ -33,7 +33,7 @@ int compat___vsnprintf_chk(char *s, size_t n, int flag, size_t slen, const char 
 int compat_sched_get_priority_max(int policy) { (void)policy; return 0x3f; }
 int compat_sched_get_priority_min(int policy) { (void)policy; return 0; }
 
-void compat_pthread_exit(void *ret) { (void)ret; svcExitThread(); }
+/* compat_pthread_exit: en compat.c (tiene que dar de baja al hilo) */
 
 int compat_getrandom(void *buf, size_t n, unsigned flags) { (void)flags; randomGet(buf, n); return (int)n; }
 

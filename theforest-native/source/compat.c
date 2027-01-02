@@ -1174,6 +1174,7 @@ static void recoger_muertos(void) {
     }
     mutexUnlock(&g_dead_mtx);
 }
+static void hilo_fin(ThRec *r) { claves_fin(); live_set(r, 0); muerto(r, 1); }
 static void th_entry(void *p) {
     ThRec *r = p; t_self = r; compat_tls_setup();
     live_set(r, 1);
@@ -1182,10 +1183,16 @@ static void th_entry(void *p) {
     static int nlog; int lg = __atomic_fetch_add(&nlog, 1, __ATOMIC_RELAXED) < 40;
     if (lg) plog("hilo del juego empieza: %p", (void *)r->fn);
     r->ret = r->fn(r->arg);
-    claves_fin();
-    live_set(r, 0);
     if (lg) plog("hilo del juego termino: %p", (void *)r->fn);
-    muerto(r, 1);
+    hilo_fin(r);
+}
+/* Asi terminan los hilos de Windows (ExitThread) y los de Mono. Antes solo paraba el hilo: quedaba en g_live para siempre (el
+   GC y el medidor tocaban un registro ya liberado), no corrian sus destructores y su pila no se devolvia. */
+void compat_pthread_exit(void *ret) {
+    ThRec *r = t_self;
+    if (r) { r->ret = ret; hilo_fin(r); }
+    threadExit();
+    for (;;) svcSleepThread(1000000000ll);
 }
 
 /* pthread_attr_t de bionic arm64 (64 bytes): flags u32 @0, stack_base @8, stack_size @16 */
@@ -1205,12 +1212,12 @@ int compat_pthread_create(unsigned long *out, const void *a, void *(*fn)(void *)
     if (a) { stack = *(const size_t *)((const char *)a + 16); det = *(const unsigned *)a & 1; }
     /* Las pilas de libnx salen del mismo heap que malloc: si un hilo del juego se pasa de su pila, pisa memoria
        de malloc sin avisar. Minimo 4 MB (Android da 1 MB, pero su pila tiene pagina de guarda y la de libnx no). */
-    /* los de libmain (fn suyo) usan la pila x86 aparte: con 1 a 2 MB de la nativa les basta. Los de DXVK compilan shaders: 4 MB */
+    /* los de libmain (fn suyo) usan la pila x86 aparte: con 1 MB de la nativa les basta. Los de DXVK compilan shaders: 2 MB */
     int suyo = (uint64_t)(uintptr_t)fn - g_game_base < 0x1000000;
-    if (stack < (4u << 20)) stack = suyo ? 1u << 20 : 4u << 20;
+    if (stack < (4u << 20)) stack = suyo ? 1u << 20 : 2u << 20;   /* medido: la mas llena uso el 2 % */
     /* El mod pide 512 MB para el hilo principal y 64 MB para cada hilo de Windows: en Android solo ocupan lo que se usa,
        aqui se apartan completos (1.5 GB). */
-    if (stack >= (512u << 20)) stack = 16u << 20; else if (stack > (4u << 20)) stack = stack >= (64u << 20) ? 2u << 20 : stack < (16u << 20) ? stack : 16u << 20;
+    if (stack >= (512u << 20)) stack = 8u << 20; else if (stack > (4u << 20)) stack = stack >= (64u << 20) ? 1u << 20 : stack < (16u << 20) ? stack : 16u << 20;
     stack = (stack + 0xfff) & ~(size_t)0xfff;
     recoger_muertos();
     ThRec *r = calloc(1, sizeof *r);
@@ -1362,15 +1369,7 @@ void compat_cpu_report(void) {
     ThRec *quien[2] = { top[0], NULL };
     for (int i = 0; i < MAXLIVE; i++) if (g_live[i] && g_live[i] != top[0] && (uint64_t)(uintptr_t)g_live[i]->fn == g_game_base + 0x95188c) quien[1] = g_live[i];
     for (int q = 0; q < 2; q++) for (int i = 0; quien[q] && i < (q ? 4 : 20); i++) { if (muestra(quien[q], &ms[q * 20 + nm[q]])) nm[q]++; svcSleepThread(3000000); }
-    /* pilas: cuanto se aparta y que tanto se llenan (empiezan en ceros; se mira un pedacito de cada pagina) */
-    size_t pt = 0, pu = 0, pm = 0; unsigned peor = 0; uint64_t pf = 0;
-    if (vez % 6 == 0) for (int i = 0; i < MAXLIVE; i++) if (g_live[i] && g_live[i]->t.stack_mirror) {
-        const uint8_t *s = g_live[i]->t.stack_mirror; size_t n = g_live[i]->t.stack_sz, o = 0;
-        while (o < n && !((const uint64_t *)(s + o))[0] && !((const uint64_t *)(s + o))[64] && !((const uint64_t *)(s + o))[256] && !((const uint64_t *)(s + o))[400]) o += 4096;
-        size_t u = n - o; pt += n; pu += u; unsigned c = (unsigned)(u * 100 / n); if (c > peor) { peor = c; pm = n; pf = (uint64_t)(uintptr_t)g_live[i]->fn; }
-    }
     mutexUnlock(&g_live_mtx);
-    if (pt) { char a[40]; nombre(a, sizeof a, pf); plog("pilas: %u MB apartados, %u MB usados; la mas llena %u%% de %u KB (%s)", (unsigned)(pt >> 20), (unsigned)(pu >> 20), peor, (unsigned)(pm >> 10), a); }
     u64 dt = now - lt; memset(prev, 0, sizeof prev); memcpy(prev, cur, sizeof cur[0] * (size_t)nc);
     if (lt) {
         char b[700], a[40]; int k = snprintf(b, sizeof b, "cpu: %d hilos, mmap %u MB, gc %u MB, gpu %u MB |", nh, (unsigned)(g_map_live >> 20), (unsigned)(g_gc_mem >> 20), (unsigned)(g_gpu_mem >> 20));
