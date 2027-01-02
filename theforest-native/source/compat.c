@@ -383,22 +383,24 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     (void)prot;
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
 
-    /* Direccion FIJA pedida (el recompilador pone TheForest.exe en su ImageBase 0x140000000).
-       En Horizon no hay MAP_FIXED; reservamos memoria del heap y la espejamos en esa direccion
-       con svcMapMemory. Si la Switch no deja esa direccion, el log da el codigo de error. */
-    if (a && (fl & 0x10 /*MAP_FIXED*/)) {
+    /* El recompilador pide su ImageBase (0x140000000) como PISTA de direccion (sin MAP_FIXED)
+       y exige que mmap devuelva esa direccion EXACTA. Honramos cualquier pista de direccion
+       espejando memoria del heap ahi con svcMapMemory; si la Switch la rechaza, caemos al heap
+       normal y el log da el rc para pivotar. */
+    if (a) {
         void *src = memalign(0x1000, al);
-        if (!src) { plog("mmap fija: sin memoria"); return (void *)-1; }
-        Result rc = svcMapMemory(a, src, al);
-        if (R_FAILED(rc)) {
-            plog("mmap fija 0x%llx (len 0x%zx): svcMapMemory rc=0x%x", (unsigned long long)(uintptr_t)a, al, rc);
+        if (src) {
+            Result rc = svcMapMemory(a, src, al);
+            if (R_SUCCEEDED(rc)) {
+                memset(a, 0, al);
+                if (fd >= 0 && !(fl & 0x20)) mmap_readinto(a, len, fd, off);   /* cargar archivo si lo hay */
+                plog("mmap pista 0x%llx (len 0x%zx) OK", (unsigned long long)(uintptr_t)a, al);
+                return a;
+            }
+            plog("mmap pista 0x%llx (len 0x%zx): svcMapMemory rc=0x%x -> heap", (unsigned long long)(uintptr_t)a, al, rc);
             free(src);
-            return (void *)-1;
         }
-        memset(a, 0, al);
-        if (!(fl & 0x20)) mmap_readinto(a, len, fd, off);   /* cargar el archivo en la direccion fija */
-        plog("mmap fija 0x%llx (len 0x%zx) OK", (unsigned long long)(uintptr_t)a, al);
-        return a;
+        /* cae al heap normal abajo */
     }
 
     void *p = memalign(0x1000, al);
@@ -406,6 +408,21 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     if ((fl & 0x20) || fd < 0) { memset(p, 0, len); return p; }   /* anonimo: memoria en blanco */
     mmap_readinto(p, len, fd, off);   /* respaldado por archivo: reservar y leer */
     return p;
+}
+
+/* El mod cambia permisos de las secciones del PE tras mapearlo (p.ej. pide ejecutable).
+   Logueamos cada llamada para ver el patron; si pide ejecutable intentamos svcSetMemoryPermission
+   (probablemente no permitido en memoria normal -> confirma que hace falta memoria de codigo/JIT).
+   Devolvemos 0 (exito) para que el mod avance lo mas posible y el log muestre hasta donde llega. */
+int compat_mprotect(void *addr, size_t len, int prot) {
+    size_t al = (len + 0xfff) & ~(size_t)0xfff;
+    plog("mprotect 0x%llx len 0x%zx prot=%d%s%s%s", (unsigned long long)(uintptr_t)addr, len, prot,
+         (prot & 1) ? " R" : "", (prot & 2) ? " W" : "", (prot & 4) ? " X" : "");
+    if (prot & 4) {   /* PROT_EXEC */
+        Result rc = svcSetMemoryPermission(addr, al, Perm_Rx);
+        plog("  -> svcSetMemoryPermission Rx rc=0x%x", rc);
+    }
+    return 0;
 }
 
 /* ---------- tiempo ---------- */
