@@ -58,6 +58,7 @@ void *compat_dlopen(const char *name, int flags) {
     }
     free(buf);
     plog("[dl] %s: imports %zu reales, %zu stub", bn, g_libs[slot].img.n_import_real, g_libs[slot].img.n_import_stub);
+    if (strstr(bn, "dxvk")) { extern void d3dtex_engancha(SoImage *); d3dtex_engancha(&g_libs[slot].img); }
     if (so_activate(&g_libs[slot].img, err, sizeof err)) { plog("[dl] ERROR al mapear %s: %s", bn, err); snprintf(g_dlerr, sizeof g_dlerr, "%s", err); g_dl_img = NULL; return NULL; }
     SoImage *im = &g_libs[slot].img;
     if (im->init_n) {
@@ -78,7 +79,6 @@ void *compat_dlsym(void *handle, const char *name) {
         if (g_libs[i].vulkan) return (void *)vk_bridge_gipa(NULL, name);   /* todo Vulkan por el puente */
         void *p = so_find(&g_libs[i].img, name);
         if (!p) { static int c; if (c++ < 40) plog("[dl] dlsym('%s') -> NO en %s", name, g_libs[i].name); }
-        { extern void *d3dtex_dlsym(const char *, void *, uint64_t); p = d3dtex_dlsym(name, p, g_libs[i].img.base); }
         return p;
     }
     return NULL;

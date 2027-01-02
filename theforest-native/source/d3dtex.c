@@ -25,8 +25,7 @@ typedef int32_t (*FnTex)(void *, const Desc *, const Sub *, void **);
 typedef int32_t (*FnSrv)(void *, void *, const SrvDesc *, void **);
 typedef void (*FnCopy)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, const void *);
 typedef void (*FnUpd)(void *, void *, uint32_t, const void *, const void *, uint32_t, uint32_t);
-typedef int32_t (*FnDev)(void *, int, void *, uint32_t, const void *, uint32_t, uint32_t, void **, void *, void **);
-static FnTex o_tex; static FnSrv o_srv; static FnCopy o_copy; static FnUpd o_upd; static FnDev o_dev;
+static FnTex o_tex; static FnSrv o_srv; static FnCopy o_copy; static FnUpd o_upd;
 int g_tex_modo = 1;                     /* 0 completa, 1 media, 2 baja */
 extern volatile size_t g_gpu_mem;
 static uint64_t g_full, g_real; static unsigned g_nred, g_nfail;
@@ -106,28 +105,25 @@ static void h_copy(void *c, void *dst, uint32_t ds, uint32_t x, uint32_t y, uint
     if (b) { if (ss < b) { static int n; if (n++ < 10) plog("texturas: copia desde un tamano quitado (se salta)"); return; } ss -= b; }
     o_copy(c, dst, ds, x, y, z, src, ss, box);
 }
-/* las tablas de DXVK 1.9.2 (revisadas en la libreria): si algo no coincide no se toca nada */
-static uint64_t g_base;
-static int32_t h_dev(void *ad, int dt, void *sw, uint32_t fl, const void *lv, uint32_t nl, uint32_t sdk, void **dev, void *got, void **ctx) {
-    void *c = NULL; void **pc = ctx ? ctx : &c;
-    int32_t r = o_dev(ad, dt, sw, fl, lv, nl, sdk, dev, got, pc);
-    if (r < 0 || !dev || !*dev || !*pc || o_tex) return r;
-    void **vd = *(void ***)*dev, **vc = *(void ***)*pc;
-    uint64_t t[4] = { (uint64_t)(uintptr_t)vd[5], (uint64_t)(uintptr_t)vd[7], (uint64_t)(uintptr_t)vc[46], (uint64_t)(uintptr_t)vc[48] };
-    if (t[0] - g_base != 0x29e9cc || t[1] - g_base != 0x29f12c || t[2] - g_base != 0x2745d8 || t[3] - g_base != 0x29b054)
-        plog("texturas: DXVK distinto, sin cambios (+%llx +%llx +%llx +%llx)", (unsigned long long)(t[0] - g_base), (unsigned long long)(t[1] - g_base), (unsigned long long)(t[2] - g_base), (unsigned long long)(t[3] - g_base));
-    else {
-        o_srv = (FnSrv)vd[7]; o_copy = (FnCopy)vc[46]; o_upd = (FnUpd)vc[48]; o_tex = (FnTex)vd[5];
-        vc[46] = (void *)h_copy; vc[48] = (void *)h_upd; vd[7] = (void *)h_srv; vd[5] = (void *)h_tex;
-        plog("texturas: enganchadas (%s)", g_tex_modo == 0 ? "completas" : g_tex_modo == 1 ? "media" : "baja");
+#ifndef HOST_TEST
+/* El mod no pide D3D11CreateDevice por nombre (usa la tabla de hp_dxvk_get_backend) y clasifica las funciones por su direccion:
+   se engancha la entrada de cada una dentro de DXVK, antes de activarlo. Direcciones de la 1.9.2 (md5 revisado por su codigo). */
+#include "loader.h"
+uint64_t g_dx_back[4];
+extern char dx_orig_0[], dx_orig_1[], dx_orig_2[], dx_orig_3[];
+void d3dtex_engancha(SoImage *so) {
+    static const struct { uint32_t off, a, b; } f[4] = { { 0x29e9cc, 0xd101c3ff, 0xa9057bfd }, { 0x29f12c, 0xd101c3ff, 0xa9037bfd }, { 0x2745d8, 0xd10083ff, 0xa9017bfd }, { 0x29b054, 0xa9bb7bfd, 0xa90167fa } };
+    for (int i = 0; i < 4; i++) {
+        const uint32_t *w = (const uint32_t *)(so->rw + f[i].off);
+        if (f[i].off + 8 > so->span || w[0] != f[i].a || w[1] != f[i].b) { plog("texturas: DXVK distinto en +%x, sin cambios", f[i].off); return; }
     }
-    if (c) ((uint32_t (*)(void *))(*(void ***)c)[2])(c);
-    return r;
+    o_tex = (FnTex)(void *)dx_orig_0; o_srv = (FnSrv)(void *)dx_orig_1; o_copy = (FnCopy)(void *)dx_orig_2; o_upd = (FnUpd)(void *)dx_orig_3;
+    void *h[4] = { (void *)h_tex, (void *)h_srv, (void *)h_copy, (void *)h_upd }; int n = 0;
+    /* primero las que solo traducen; CreateTexture2D al final: si algo falla no queda ninguna textura achicada a medias */
+    for (int i = 3; i >= 0; i--) { g_dx_back[i] = so->base + f[i].off + 4; if (so_patch_b(so, f[i].off, f[i].a, h[i]) != 1) break; n++; }
+    plog("texturas: %d de 4 enganchadas (%s)", n, g_tex_modo == 0 ? "completas" : g_tex_modo == 1 ? "media" : "baja");
 }
-void *d3dtex_dlsym(const char *name, void *p, uint64_t base) {
-    if (!p || strcmp(name, "D3D11CreateDevice")) return p;
-    o_dev = (FnDev)p; g_base = base; return (void *)h_dev;
-}
+#endif
 void d3dtex_report(void) {
     static unsigned a; if (g_nred == a) return; a = g_nred;
     plog("texturas: %u mas chicas (creadas desde el inicio: completas serian %u MB, quedaron en %u MB), fallos %u", g_nred, (unsigned)(g_full >> 20), (unsigned)(g_real >> 20), g_nfail);

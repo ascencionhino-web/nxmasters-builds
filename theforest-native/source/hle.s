@@ -33,3 +33,19 @@ hle_store:                              /* reemplaza "mov w20, #2" de +0x4c2c90:
     adrp x16, g_hle_back2
     ldr  x16, [x16, :lo12:g_hle_back2]
     br   x16
+
+/* funciones originales de DXVK enganchadas en d3dtex.c: su 1a instruccion y de vuelta a la 2a */
+    .macro ORIG n, ins:vararg
+    .global dx_orig_\n
+    .type dx_orig_\n, %function
+    .balign 16
+dx_orig_\n:
+    \ins
+    adrp x16, g_dx_back+8*\n
+    ldr  x16, [x16, :lo12:g_dx_back+8*\n]
+    br   x16
+    .endm
+    ORIG 0, sub sp, sp, #0x70
+    ORIG 1, sub sp, sp, #0x70
+    ORIG 2, sub sp, sp, #0x20
+    ORIG 3, stp x29, x30, [sp, #-0x50]!

@@ -134,7 +134,7 @@ int compat_fputs(const char *s, void *f) { if (es_std(f)) { std_out(s, strlen(s)
    Desde Android 11 la memoria nueva viene en ceros y el programa se acostumbra; la de newlib trae lo que hubiera antes:
    fallos que salen a veces. */
 uint64_t g_hle[4096], g_hle_back, g_hle_back2;   /* hle.s */
-/* medidor: quien tiene los pedazos de 64 KB o mas, y cuanto de eso sigue en ceros (en Android eso no ocupa memoria) */
+/* medidor: quien tiene los pedazos de 64 KB o mas */
 #define MED_N 16384
 static struct { uint8_t *p; size_t n; uint64_t lr; int sig; } g_med[MED_N + 1]; static int g_medh[4096], g_medlibre, g_medsig = 1; static Mutex g_medm;
 static unsigned medh(const void *p) { return (unsigned)(((uint64_t)(uintptr_t)p >> 4) * 0x9E3779B97F4A7C15ull >> 52); }
@@ -152,28 +152,23 @@ static void med_quita(void *p) {   /* antes de soltar el pedazo */
     mutexUnlock(&g_medm);
 }
 void compat_mem_report(void) {
-    struct { uint64_t lr; size_t n, cero; int c; } q[24]; int nq = 0; size_t tot = 0, cero = 0; memset(q, 0, sizeof q);
-    u64 t0 = armGetSystemTick();
+    struct { uint64_t lr; size_t n; int c; } q[24]; int nq = 0; size_t tot = 0; memset(q, 0, sizeof q);
     for (int i = 1; i <= MED_N; i++) {
-        mutexLock(&g_medm);      /* con el candado: si otro hilo lo suelta a medias, esa memoria puede volverse la pila de un hilo */
+        mutexLock(&g_medm);      /* NO leer esa memoria: mientras la SD escribe en ella, el kernel la cierra para todos (log f389dd4e) */
         if (i >= g_medsig) { mutexUnlock(&g_medm); break; }
-        uint8_t *p = g_med[i].p; size_t n = g_med[i].n, z = 0; uint64_t lr = g_med[i].lr;
-        if (p) for (uint8_t *a = (uint8_t *)(((uintptr_t)p + 4095) & ~4095ull); a + 4096 <= p + n; a += 4096) {
-            const uint64_t *w = (const uint64_t *)a; int k = 0; while (k < 512 && !(w[k] | w[k + 1] | w[k + 2] | w[k + 3])) k += 4;
-            if (k == 512) z += 4096;
-        }
+        uint8_t *p = g_med[i].p; size_t n = g_med[i].n; uint64_t lr = g_med[i].lr;
         mutexUnlock(&g_medm);
         if (!p) continue;
-        tot += n; cero += z; int j = 0; while (j < nq && q[j].lr != lr) j++;
+        tot += n; int j = 0; while (j < nq && q[j].lr != lr) j++;
         if (j == nq) { if (nq == 24) continue; q[nq++].lr = lr; }
-        q[j].n += n; q[j].cero += z; q[j].c++;
+        q[j].n += n; q[j].c++;
     }
     struct mallinfo mi = mallinfo();
-    plog("memoria: en pedazos grandes %u MB (en ceros %u MB), libre entre pedazos %u MB, tope pedido %u MB, medir tardo %u ms", (unsigned)(tot >> 20), (unsigned)(cero >> 20), (unsigned)((size_t)mi.fordblks >> 20), (unsigned)((size_t)mi.arena >> 20), (unsigned)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+    plog("memoria: en pedazos grandes %u MB, libre entre pedazos %u MB, tope pedido %u MB", (unsigned)(tot >> 20), (unsigned)((size_t)mi.fordblks >> 20), (unsigned)((size_t)mi.arena >> 20));
     for (int v = 0; v < 10; v++) {
         int m = -1; for (int j = 0; j < nq; j++) if (q[j].n && (m < 0 || q[j].n > q[m].n)) m = j;
         if (m < 0) break;
-        extern uint64_t g_game_base; plog("   mod+%llx: %u MB en %d pedazos, en ceros %u MB", (unsigned long long)(q[m].lr - g_game_base), (unsigned)(q[m].n >> 20), q[m].c, (unsigned)(q[m].cero >> 20)); q[m].n = 0;
+        extern uint64_t g_game_base; plog("   mod+%llx: %u MB en %d pedazos", (unsigned long long)(q[m].lr - g_game_base), (unsigned)(q[m].n >> 20), q[m].c); q[m].n = 0;
     }
 }
 static void *ceros(size_t n) { void *p = malloc(n); if (p) memset(p, 0, n); return p; }
