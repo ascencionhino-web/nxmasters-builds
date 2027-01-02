@@ -285,6 +285,7 @@ static void opciones(void) {
         "# limite de cuadros por segundo (0 = sin limite)\nHP_FPS_CAP=30\n"
         "# botones: letra (A es A) o posicion (como un control de Xbox)\nBOTONES=letra\n"
         "# contador de FPS en pantalla (vacio = apagado)\nDXVK_HUD=fps\n";
+    setenv("HP_DXVK_CHUNK_MB", "16", 1);   /* DXVK aparta memoria de la GPU en bloques: de 32 MB sobraba mucho */
     FILE *f = fopen(DIR_ "/opciones.txt", "r");
     if (!f) { f = fopen(DIR_ "/opciones.txt", "w"); if (f) { fputs(def, f); fclose(f); } f = fopen(DIR_ "/opciones.txt", "r"); }
     if (!f) return;
