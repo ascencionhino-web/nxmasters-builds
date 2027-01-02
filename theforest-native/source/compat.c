@@ -25,6 +25,7 @@
    de rutas absolutas (/tmp, /dev, ...) van a .../fs para no ensuciar. */
 void plog(const char *fmt, ...);
 extern uint64_t g_game_base;
+#include "jitmem.h"
 static const char *fixpath(const char *p, char *out, size_t n) {
     if (!p) return p;
     if (!strncmp(p, "sdmc:", 5) || !strncmp(p, "romfs:", 6)) return p;
@@ -408,7 +409,8 @@ static void dump_regions_once(void) {
 void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
     size_t al = (len + 0xfff) & ~(size_t)0xfff;
     if (prot & 4) { static int nx; if (nx < 24) { nx++; plog("mmap EJECUTABLE: pista 0x%llx len 0x%zx prot=%d flags=0x%x fd=%d (llama +0x%llx)",
-        (unsigned long long)(uintptr_t)a, len, prot, fl, fd, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); } }
+        (unsigned long long)(uintptr_t)a, len, prot, fl, fd, (unsigned long long)((uintptr_t)__builtin_return_address(0) - g_game_base)); }
+        if (fd < 0 || (fl & 0x20)) { void *x = jit_mem_alloc(len); return x ? x : (void *)-1; } }
 
     /* El recompilador pide su ImageBase (0x140000000) como PISTA de direccion y exige que mmap
        devuelva esa direccion EXACTA. En Horizon, svcMapMemory no vale para direcciones arbitrarias
@@ -470,6 +472,10 @@ void *compat_mmap(void *a, size_t len, int prot, int fl, int fd, long off) {
 int compat_mprotect(void *addr, size_t len, int prot) {
     uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xfff;
     size_t al = (((uintptr_t)addr + len + 0xfff) & ~(uintptr_t)0xfff) - a;
+    if (JIT_IN(a)) {   /* JIT: siempre se puede escribir (excp.s); al pasar a ejecutable solo falta la cache */
+        if (prot & 4) jit_mem_sync((void *)a, al);
+        return 0;
+    }
     int code = in_code_region(a, al);
     plog("mprotect 0x%llx len 0x%zx prot=%d%s%s%s code=%d", (unsigned long long)(uintptr_t)addr, len, prot,
          (prot & 1) ? " R" : "", (prot & 2) ? " W" : "", (prot & 4) ? " X" : "", code);
